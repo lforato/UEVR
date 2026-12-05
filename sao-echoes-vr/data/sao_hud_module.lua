@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 11
+local CONFIG_VERSION = 13
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -31,6 +31,7 @@ local defaults = {
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
     -- so the top row stays put in view while the bottom row ends up lower.
+    apply_uevr_settings = false, -- true = force the uevr_settings values below on every load
     quad_drop = 0.0, -- OFF: lowering the whole HUD image did not give the wanted result (see git history)
     -- The top row can only be raised back this many UI pixels before it leaves the top of the image
     -- (it only has about 46px of native margin + the general margin). Past that it drops a little in view.
@@ -64,12 +65,12 @@ local defaults = {
         -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
         -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
         -- corner so shrinking keeps the outer corner in place.
-        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
         -- Button hint text ("Standard Light Attacks" ...): anchor unreadable, so same shift as the skills /
         -- consumables next to them, which keeps the game's own arrangement.
-        { name = "button_hints_right", child = "ButtonGuideRight", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "button_hints_left",  child = "ButtonGuideLeft",  extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "button_hints_right", child = "ButtonGuideRight", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
+        { name = "button_hints_left",  child = "ButtonGuideLeft",  extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
         { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.03,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
@@ -211,16 +212,49 @@ local function apply_scale(widget, rule, what)
 end
 
 -- Apply the UEVR overlay options (distance, size, offsets) from the config
+-- UEVR overlay options (UI distance, offsets, size). NOTE: set_mod_value is a plain function on the
+-- VR object, so it must be called with a DOT (a colon passes the object as the key and UEVR silently
+-- ignores the call). get_mod_value is a method, so it uses a colon.
+local y_offset_applied = false
+local function set_uevr_value(key, value)
+    local ok, err = pcall(function()
+        uevr.params.vr.set_mod_value(key, string.format("%.3f", value))
+        local rb = uevr.params.vr:get_mod_value(key)
+        log_once(string.format("setmod_%s_%.3f", key, value), string.format("[sao_hud] set %s = %.3f (read back: %s)", key, value, tostring(rb)))
+    end)
+    if not ok then log_error("set_mod_value " .. key, err) end
+end
+
 local function apply_uevr_settings()
     if config.uevr_settings == nil then return end
-    for key, value in pairs(config.uevr_settings) do
-        local ok, err = pcall(function()
-            if key == "UI_Y_Offset" then value = value - (config.quad_drop or 0) end
-            uevr.params.vr:set_mod_value(key, string.format("%.3f", value))
-        end)
-        if not ok then log_error("set_mod_value " .. key, err) end
+    -- Only force the saved overlay values when explicitly enabled (the user tunes them by hand)
+    if config.apply_uevr_settings then
+        for key, value in pairs(config.uevr_settings) do
+            if key ~= "UI_Y_Offset" then set_uevr_value(key, value) end
+        end
+    end
+    -- Vertical lowering of the whole HUD image (off by default)
+    local base_y = config.uevr_settings.UI_Y_Offset or 0.0
+    local drop = config.quad_drop or 0.0
+    if drop ~= 0.0 then
+        set_uevr_value("UI_Y_Offset", base_y - drop)
+        y_offset_applied = true
+    elseif y_offset_applied or config.apply_uevr_settings then
+        set_uevr_value("UI_Y_Offset", base_y)
+        y_offset_applied = false
     end
 end
+
+-- Log the overlay values UEVR is really using right now (so they can be adopted as defaults)
+do
+    local parts = {}
+    for _, key in ipairs({ "UI_Distance", "UI_X_Offset", "UI_Y_Offset", "UI_Size", "UI_Framework_Distance", "UI_Framework_Size" }) do
+        local ok, v = pcall(function() return uevr.params.vr:get_mod_value(key) end)
+        parts[#parts + 1] = key .. "=" .. (ok and tostring(v) or "?")
+    end
+    log_line("[sao_hud] current UEVR UI settings: " .. table.concat(parts, ", "))
+end
+
 apply_uevr_settings()
 
 -- Pick up edits made to the config file from outside (e.g. tuned by hand), without a restart
@@ -298,6 +332,7 @@ local function process_widget(widget, full, w, h)
     local comp = math.min((config.quad_drop or 0) * px_per_m, config.comp_cap_px or 100)
     dy = dy - comp * (1.0 - cached.ay)
 
+    if rule and rule.keep_vertical then dy = 0.0 end -- keep the game's own vertical position
     apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
