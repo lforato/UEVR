@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 22
+local CONFIG_VERSION = 23
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -29,7 +29,7 @@ local defaults = {
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
     -- Sword-skill circles: shown side by side with a swing-direction arrow on each (down / up / sideways).
-    skill_arrows = { enabled = true, row = true, gap = 130, texture = 1, base_angle = 0, scale = 1.0 },
+    skill_arrows = { enabled = true, row = true, gap = 130, texture = 1, dot = 1, base_angle = 0, scale = 1.0, spread = 14 },
     -- Weapon / shield in the hands (UEVR object hook). Off until switched on in the overlay.
     weapons = {
         enabled = false,
@@ -121,7 +121,7 @@ local vector2d_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.
 local logged_once = {}
 local seen_names = {}
 local errors_logged = 0
-local skill_keys, skill_icons, skill_sk = {}, {}, {}   -- per skill: key widget, glyph Image, skill-icon widget
+local skill_keys, skill_icons, skill_icons2, skill_sk = {}, {}, {}, {}   -- per skill: key widget, glyph Image, skill-icon widget
 local skill_slots = {}    -- 1,2,3 -> the skill button widgets of the skills HUD (shift + RB / RT / A)
 local consume_slots = {}  -- 1 left, 2 up, 3 right, 4 down -> the circle widgets of the consumables HUD
 local anchor_cache = {} -- widget address -> { ax, ay, ok }
@@ -421,6 +421,11 @@ local function scan()
                 local gn = (gl == "VirtualRightTop" and 1) or (gl == "VirtualRightBottom" and 2) or (gl == "Bottom" and 3) or nil
                 if gn then skill_icons[gn] = widget end
             end
+            local gl2 = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
+            if gl2 then
+                local gn2 = (gl2 == "VirtualRightTop" and 1) or (gl2 == "VirtualRightBottom" and 2) or (gl2 == "Bottom" and 3) or nil
+                if gn2 then skill_icons2[gn2] = widget end
+            end
             local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
             if slot_name then
                 local n = (slot_name == "Left" and 1) or (slot_name == "UP" and 2) or (slot_name == "Right" and 3) or (slot_name == "Down" and 4) or nil
@@ -652,6 +657,99 @@ local function consume_visual()
     end
 end
 
+-- Skill circles in a row + direction markers made from textures the game already ships with:
+-- skill 1 = up/down double arrow, skill 2 = left/right double arrow (two single arrows back to back), skill 3 = a dot
+local ARROW_TEXTURES = {
+    "T_Console_Tub_Arrow", "T_LongPressBG_Slective_Arrow", "T_Console_Parameter_Arrow", "T_ChestMenu_Arrow",
+    "T_Infomation_Arrow", "T_Wheel_TextBG_Arrow", "T_ChatMenu_ArrowIcon",
+}
+local DOT_TEXTURES = {
+    "T_Cockpit_Dot_V", "T_Cockpit_Dot_Ellipse_H_Single", "T_GaugeBossHP_GaugeBG_Dot", "T_BadState_Gauge_Dot",
+    "T_MonumentOfLife_Dot", "T_AreaTitle_Dot_C_H", "T_Console_Blacksmith_Circle_Dot", "T_Cockpit_AroundDot_Single_C_H",
+}
+local skill_pos, skill_orig, skill_orig2, arrows_on = {}, {}, {}, false
+local tex_cache = {}
+
+local function find_texture(name)
+    if tex_cache[name] == nil then
+        local tex = nil
+        pcall(function()
+            local cls = uevr.api:find_uobject("Class /Script/Engine.Texture2D")
+            for _, o in ipairs(cls:get_objects_matching(false)) do
+                if string.find(o:get_full_name(), "/" .. name .. "." .. name, 1, true) then tex = o; break end
+            end
+        end)
+        tex_cache[name] = tex or false
+    end
+    return tex_cache[name] or nil
+end
+local function skill_row_layout()
+    local c = config.skill_arrows
+    if not c.row then return end
+    for n = 1, 3 do
+        local key = skill_keys[n]
+        if key and not skill_pos[n] then
+            pcall(function() local v = key.Slot:GetPosition(); skill_pos[n] = { x = v.X, y = v.Y } end)
+        end
+    end
+    local p1 = skill_pos[1]
+    if not p1 then return end
+    for n = 1, 3 do
+        local p = skill_pos[n]
+        if p then
+            local dx, dy = p1.x + (n - 1) * c.gap - p.x, p1.y - p.y
+            if skill_keys[n] then set_translation(skill_keys[n], dx, dy, "skill_row") end
+            if skill_sk[n] then set_translation(skill_sk[n], dx, dy, "skill_row") end
+        end
+    end
+end
+
+local function place(icon, tex, angle, dx, dy, scale)
+    icon:call("SetBrushFromTexture", tex, false)
+    icon:call("SetRenderTransformAngle", angle)
+    icon:call("SetRenderScale", make_vec2(scale, scale))
+    icon:call("SetRenderTranslation", make_vec2(dx, dy))
+    icon:call("SetRenderOpacity", 1.0)
+end
+
+local function reset_icon(icon, orig)
+    icon:call("SetBrushFromTexture", orig, false)
+    icon:call("SetRenderTransformAngle", 0.0)
+    icon:call("SetRenderScale", make_vec2(1.0, 1.0))
+    icon:call("SetRenderTranslation", make_vec2(0.0, 0.0))
+    icon:call("SetRenderOpacity", 1.0)
+end
+
+local function apply_arrows(on)
+    local c = config.skill_arrows
+    if not c.enabled then on = false end
+    local arrow = on and find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1]) or nil
+    local dot = on and find_texture(DOT_TEXTURES[c.dot] or DOT_TEXTURES[1]) or nil
+    local g, s, b = c.spread, c.scale, c.base_angle
+    for n = 1, 3 do
+        local a1, a2 = skill_icons[n], skill_icons2[n]
+        pcall(function()
+            if on and (arrow or dot) then
+                if a1 and skill_orig[n] == nil then skill_orig[n] = a1.Brush.ResourceObject or false end
+                if a2 and skill_orig2[n] == nil then skill_orig2[n] = a2.Brush.ResourceObject or false end
+                if n == 1 and arrow then
+                    if a1 then place(a1, arrow, -90 + b, 0, -g, s) end
+                    if a2 then place(a2, arrow, 90 + b, 0, g, s) end
+                elseif n == 2 and arrow then
+                    if a1 then place(a1, arrow, 180 + b, -g, 0, s) end
+                    if a2 then place(a2, arrow, 0 + b, g, 0, s) end
+                elseif n == 3 and dot then
+                    if a1 then place(a1, dot, 0, 0, 0, s) end
+                    if a2 then a2:call("SetRenderOpacity", 0.0) end
+                end
+            else
+                if a1 and skill_orig[n] then reset_icon(a1, skill_orig[n]); skill_orig[n] = nil end
+                if a2 and skill_orig2[n] then reset_icon(a2, skill_orig2[n]); skill_orig2[n] = nil end
+            end
+        end)
+    end
+    arrows_on = on and (arrow ~= nil or dot ~= nil)
+end
 local skill_prev_active, skill_prev_sel = false, -1
 local function tint_skill(n, r, g, b)
     local wdg = skill_slots[n]
@@ -676,77 +774,6 @@ local function skill_visual()
     end
 end
 
--- Skill circles in a row + swing-direction arrows (arrow textures already ship with the game)
-local ARROW_TEXTURES = {
-    "T_Console_Tub_Arrow", "T_LongPressBG_Slective_Arrow", "T_Console_Parameter_Arrow", "T_ChestMenu_Arrow",
-    "T_Infomation_Arrow", "T_Wheel_TextBG_Arrow", "T_ChatMenu_ArrowIcon",
-}
-local ARROW_DIR = { 90, 0, false }   -- skill 1 vertical, skill 2 sideways, skill 3 = grip + swing (no arrow); arrow texture assumed to point right
-local skill_pos, skill_orig, arrows_on = {}, {}, false
-local arrow_tex_cache = {}
-
-local function get_arrow_texture()
-    local name = ARROW_TEXTURES[config.skill_arrows.texture] or ARROW_TEXTURES[1]
-    if arrow_tex_cache[name] == nil then
-        local tex = nil
-        pcall(function()
-            local cls = uevr.api:find_uobject("Class /Script/Engine.Texture2D")
-            for _, o in ipairs(cls:get_objects_matching(false)) do
-                local full = o:get_full_name()
-                if string.find(full, "/" .. name .. "." .. name, 1, true) then tex = o; break end
-            end
-        end)
-        arrow_tex_cache[name] = tex or false
-    end
-    return arrow_tex_cache[name] or nil
-end
-
-local function skill_row_layout()
-    local c = config.skill_arrows
-    if not c.row then return end
-    for n = 1, 3 do
-        local key = skill_keys[n]
-        if key and not skill_pos[n] then
-            pcall(function() local v = key.Slot:GetPosition(); skill_pos[n] = { x = v.X, y = v.Y } end)
-        end
-    end
-    local p1 = skill_pos[1]
-    if not p1 then return end
-    for n = 1, 3 do
-        local p = skill_pos[n]
-        if p then
-            local dx, dy = p1.x + (n - 1) * c.gap - p.x, p1.y - p.y
-            if skill_keys[n] then set_translation(skill_keys[n], dx, dy, "skill_row") end
-            if skill_sk[n] then set_translation(skill_sk[n], dx, dy, "skill_row") end
-        end
-    end
-end
-
-local function apply_arrows(on)
-    local c = config.skill_arrows
-    if not c.enabled then on = false end
-    local tex = on and get_arrow_texture() or nil
-    for n = 1, 3 do
-        local icon = skill_icons[n]
-        if icon and ARROW_DIR[n] ~= false then
-            pcall(function()
-                if on and tex then
-                    if skill_orig[n] == nil then skill_orig[n] = icon.Brush.ResourceObject or false end
-                    icon:call("SetBrushFromTexture", tex, false)
-                    icon:call("SetRenderTransformAngle", ARROW_DIR[n] + c.base_angle)
-                    icon:call("SetRenderScale", make_vec2(c.scale, c.scale))
-                    icon:call("SetRenderOpacity", 1.0)
-                elseif skill_orig[n] then
-                    icon:call("SetBrushFromTexture", skill_orig[n], false)
-                    icon:call("SetRenderTransformAngle", 0.0)
-                    icon:call("SetRenderScale", make_vec2(1.0, 1.0))
-                    skill_orig[n] = nil
-                end
-            end)
-        end
-    end
-    arrows_on = on and tex ~= nil
-end
 local function tick(engine, delta)
     local okr, errr = pcall(skill_row_layout)
     if not okr then log_error("skill_row", errr) end
@@ -783,10 +810,14 @@ local function draw_ui()
         sa.texture = sa.texture % #ARROW_TEXTURES + 1; apply_arrows(false); apply_arrows(true); save_config()
     end
     imgui.same_line()
+    if imgui.button("Next dot image (" .. tostring(sa.dot) .. "/" .. #DOT_TEXTURES .. ")##sa_dot") then
+        sa.dot = sa.dot % #DOT_TEXTURES + 1; apply_arrows(false); apply_arrows(true); save_config()
+    end
     if imgui.button("Rotate arrows 90##sa_rot") then
         sa.base_angle = (sa.base_angle + 90) % 360; apply_arrows(true); save_config()
     end
     local ch3, v3 = imgui.slider_float("Circle gap##sa_gap", sa.gap, 60, 260); if ch3 then sa.gap = v3; save_config() end
+    local ch5, v5 = imgui.slider_float("Arrow spread##sa_sp", sa.spread, 0, 50); if ch5 then sa.spread = v5; apply_arrows(true); save_config() end
     local ch4, v4 = imgui.slider_float("Arrow size##sa_sc", sa.scale, 0.5, 2.5); if ch4 then sa.scale = v4; apply_arrows(true); save_config() end
     imgui.separator()
     imgui.text("Weapon / shield in hands")
