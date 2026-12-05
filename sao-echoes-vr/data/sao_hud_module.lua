@@ -674,7 +674,7 @@ local ARROW_TEXTURES = {
     "T_Console_Tub_Arrow", "T_LongPressBG_Slective_Arrow", "T_Console_Parameter_Arrow", "T_ChestMenu_Arrow",
     "T_Infomation_Arrow", "T_Wheel_TextBG_Arrow", "T_ChatMenu_ArrowIcon",
 }
-local ARROW_DIR = { 90, -90, 0 }   -- skill 1 down, skill 2 up, skill 3 sideways (arrow texture assumed to point right)
+local ARROW_DIR = { 90, 0, false }   -- skill 1 vertical, skill 2 sideways, skill 3 = grip + swing (no arrow); arrow texture assumed to point right
 local skill_pos, skill_orig, arrows_on = {}, {}, false
 local arrow_tex_cache = {}
 
@@ -721,7 +721,7 @@ local function apply_arrows(on)
     local tex = on and get_arrow_texture() or nil
     for n = 1, 3 do
         local icon = skill_icons[n]
-        if icon then
+        if icon and ARROW_DIR[n] ~= false then
             pcall(function()
                 if on and tex then
                     if skill_orig[n] == nil then skill_orig[n] = icon.Brush.ResourceObject or false end

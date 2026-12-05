@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 25
+local CONFIG_VERSION = 26
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -24,15 +24,14 @@ local defaults = {
     haptics = true,
     debug_log = true,
     belt_gesture = false,        -- reaching to the hip for a belt slot (off: the Y-button selector replaces it)
-    consume_show = 0.22,         -- seconds Y must be held before the selector appears (a shorter tap = recovery crystal)
+    consume_show = 0.15,         -- seconds the LEFT TRIGGER must be held before the selector appears (a shorter tap = recovery crystal)
     consume_assign = 1.2,        -- seconds the hand stays on one slot to open that slot's "change item" (long press)
-    consume_move = 0.07,         -- metres the LEFT hand must move from where Y was pressed to pick left / up / right / down
-    skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (swing down), 2 (swing up), 3 (swing sideways)
+    consume_flick = 0.6,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
+    skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (right grip + swing)
     crush_hold = 0.35,           -- seconds the right grip is held before it starts charging a Crush Attack (RT held)
-    map_double = 0.45,           -- press the right stick twice within this many seconds = open the map
     interact_both = true,        -- physical LEFT X presses the game's B (pick up) AND X (doors / talk) together
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
-    consume_button = true,       -- physical LEFT Y = use the recovery crystal (D-pad Down). Out of the way of fighting
+    consume_button = true,       -- LEFT TRIGGER = consumables selector (tap = recovery crystal); Y = map
     drink_gesture = false,       -- hand-at-mouth drinking (off: it fired by accident)
     fp_lock = false,             -- keep the camera in first person (calibrate first, see overlay)
     fp_calibrated = false,
@@ -158,10 +157,9 @@ local skill_sel, skill_sel_until = nil, 0.0
 local rh_lat = 0.0                              -- right hand sideways of the head (m, head frame)
 local lh_lat, lh_up = 0.0, 0.0                  -- LEFT hand: sideways of the head / height relative to the head (m)
 local con_ox, con_oy = 0.0, 0.0                 -- where the left hand was when Y went down
-local y_prev, y_since = false, 0.0
+local y_prev, y_since, lt_prev = false, 0.0, false
 local con_active, con_sel, con_dwell, con_assigned = false, nil, 0.0, false
 local holds = {}                                -- button name -> os.clock() until which it is held
-local last_r3, r3_prev = -10.0, false
 local pickup_on = false
 local face_err_logged = false
 local aim_applied = false
@@ -282,7 +280,6 @@ local function tick_inner(engine, delta)
             swing_cooldown = config.swing_cooldown
             event("swing", string.format("%s %.1f m/s", kind, last_speed))
             haptic("right", 0.08, 0.6)
-            local heavy = grip_held
             face_frames = 20
             dir_frames = config.press_frames + 2
             dir_x = (kind == "slash_left") and -1 or (kind == "slash_right") and 1 or 0
@@ -293,9 +290,12 @@ local function tick_inner(engine, delta)
                 crush_used = true
                 event("crush", "released by the swing")
             elseif shift_on then
-                -- Sword Skills (sword-hand trigger held): swing down = skill 1, up = skill 2, sideways = skill 3
-                local n = (kind == "overhead" and 1) or (kind == "upswing" and 2)
-                    or ((kind == "slash_left" or kind == "slash_right") and 3) or nil
+                -- Sword Skills (right trigger held): vertical swing = skill 1, sideways swing = skill 2,
+                -- any swing with the right grip also held = skill 3
+                local n
+                if grip_r then n = 3
+                elseif kind == "overhead" or kind == "upswing" then n = 1
+                elseif kind == "slash_left" or kind == "slash_right" then n = 2 end
                 dir_frames = 0
                 if n then
                     skill_sel, skill_sel_until = n, os.clock() + 0.7
@@ -305,8 +305,7 @@ local function tick_inner(engine, delta)
                     debug_log("skill mode: " .. kind .. " does nothing")
                 end
             else
-                if heavy then event("heavy", "(grip held)") end
-                press(heavy and config.buttons.heavy or config.buttons.light)
+                press(config.buttons.light)
             end
         end
     end
@@ -490,7 +489,7 @@ local function cutscene_probe(dt)
         else flag = false end                   -- hero but no readable camera manager: do not guess
     end)
     _G.SAO_CUTSCENE = ok and flag or false
-    if _G.SAO_CUTSCENE then con_active, con_sel, y_prev = false, nil, false; _G.SAO_CONSUME = nil; _G.SAO_SKILL = nil end
+    if _G.SAO_CUTSCENE then con_active, con_sel, lt_prev = false, nil, false; _G.SAO_CONSUME = nil; _G.SAO_SKILL = nil end
 end
 
 local function tick(engine, delta)
@@ -531,7 +530,9 @@ local function xinput(retval, user_index, state)
     -- Sword Skills: hold the LEFT TRIGGER (the game's shift). While it is held the face buttons are left alone,
     -- a swing = skill 1 (shift + RB), right grip + swing = skill 2 (shift + RT), right trigger = skill 3 (shift + A)
     trig_r = pad.bRightTrigger > 100                      -- sword-hand trigger held = skill mode
-    local shift = pad.bLeftTrigger > 100 or trig_r
+    local lt_now = pad.bLeftTrigger > 100               -- physical left trigger: consumables selector
+    pad.bLeftTrigger = 0                                 -- it never reaches the game as shift
+    local shift = trig_r
     shift_on = trig_r
     grip_r = (rb ~= nil) and ((pad.wButtons & rb) ~= 0)
     grip_l = (lb ~= nil) and ((pad.wButtons & lb) ~= 0)
@@ -580,59 +581,49 @@ local function xinput(retval, user_index, state)
     if charging and not was_charging then event("crush", "charging"); haptic("right", 0.12, 0.5) end
     if was_charging and not charging and not crush_used then event("crush", "released") end
 
-    -- Right stick pressed twice quickly = open the map (the first press still does its normal job)
-    local r3 = _G["XINPUT_GAMEPAD_RIGHT_THUMB"]
-    if r3 then
-        local r3_now = (pad.wButtons & r3) ~= 0
-        if r3_now and not r3_prev then
-            if (now - last_r3) < config.map_double then
-                pending[config.buttons.map] = config.press_frames
-                event("map", "double press")
-                last_r3 = -10.0
-            else
-                last_r3 = now
-            end
-        end
-        r3_prev = r3_now
-    end
-
     -- Skill mode: the sword-hand trigger holds the game's shift (left trigger) for us
     if trig_r then apply("LT") end
     _G.SAO_SKILL = { active = trig_r, sel = (os.clock() < skill_sel_until) and skill_sel or nil }
-    -- Consumables: hold Y, move the RIGHT hand over the slot (circle turns blue), let go of Y = use it.
-    -- Hold the hand on one slot for a while = open that slot's "change item" (a long press of its D-pad button).
-    -- A short tap of Y alone = recovery crystal.
-    if config.consume_button and not shift then
+    -- Consumables: hold the LEFT TRIGGER, flick the left stick left / up / right (items 1 / 2 / 3) or down
+    -- (recovery crystal), let go of the trigger = use it. Keep the stick pushed ~1 s = change that slot's item.
+    -- A short tap of the left trigger alone = recovery crystal. Y = map.
+    do
         local yb = _G["XINPUT_GAMEPAD_Y"]
         local y_now = yb ~= nil and (pad.wButtons & yb) ~= 0
         if yb then pad.wButtons = pad.wButtons & ~yb end        -- Y itself never reaches the game
+        if y_now and not y_prev then pending[config.buttons.map] = config.press_frames; event("map", "Y") end
+        y_prev = y_now
+    end
+    if config.consume_button and not trig_r then
         local slot_btn = { config.buttons.slot_left, config.buttons.slot_mid, config.buttons.slot_right, config.buttons.item }
-        if y_now and not y_prev then
+        if lt_now and not lt_prev then
             y_since = now; con_sel = nil; con_assigned = false; con_active = false
-            con_ox, con_oy = lh_lat, lh_up            -- the left hand's starting spot
         end
-        if y_now then
+        if lt_now then
             con_active = (now - y_since) >= config.consume_show
-            local sel = nil
+            local sel = con_sel
+            local deflected = false
             if con_active then
-                -- the LEFT hand picks: move it left / up / right / down from where it was when Y went down
-                local dl, du = lh_lat - con_ox, lh_up - con_oy
-                if math.max(math.abs(dl), math.abs(du)) >= config.consume_move then
-                    if math.abs(dl) >= math.abs(du) then sel = (dl < 0) and 1 or 3
-                    else sel = (du > 0) and 2 or 4 end
+                local sx, sy = pad.sThumbLX / 32767.0, pad.sThumbLY / 32767.0
+                if math.max(math.abs(sx), math.abs(sy)) >= config.consume_flick then
+                    deflected = true
+                    if math.abs(sx) >= math.abs(sy) then sel = (sx < 0) and 1 or 3
+                    else sel = (sy > 0) and 2 or 4 end
                 end
+                pad.sThumbLX, pad.sThumbLY = 0, 0               -- the stick selects, it does not walk
             end
             if sel ~= con_sel then
                 con_sel = sel; con_dwell = now; con_assigned = false
                 if sel then haptic("left", 0.05, 0.4) end
             end
+            if not deflected then con_dwell = now end
             if con_sel and con_sel <= 3 and not con_assigned and (now - con_dwell) >= config.consume_assign then
                 con_assigned = true
                 holds[slot_btn[con_sel]] = now + 0.9
                 event("assign", tostring(con_sel))
                 haptic("left", 0.25, 0.9)
             end
-        elseif y_prev then
+        elseif lt_prev then
             if not con_active then
                 holds[config.buttons.item] = now + 0.18
                 event("crystal")
@@ -643,11 +634,10 @@ local function xinput(retval, user_index, state)
             end
             con_active, con_sel, con_assigned = false, nil, false
         end
-        y_prev = y_now
+        lt_prev = lt_now
     else
-        con_active, con_sel, y_prev = false, nil, false
-    end
-    for name, until_t in pairs(holds) do
+        con_active, con_sel, lt_prev = false, nil, false
+    end    for name, until_t in pairs(holds) do
         if now < until_t then apply(name) else holds[name] = nil end
     end
     _G.SAO_CONSUME = { active = con_active, sel = con_sel, assigned = con_assigned }
@@ -678,19 +668,17 @@ end
 local function draw_ui()
     imgui.text("SAO motion controls (Quest 3)")
     if imgui.collapsing_header("How to play (controls)") then
-        imgui.text("Swing the sword hand = light attack. Quick RIGHT GRIP + swing = heavy attack.")
-        imgui.text("Hold the RIGHT GRIP = charge a Crush Attack; swing (or let go) to unleash it.")
-        imgui.text("Press the RIGHT STICK twice = open the map.")
-        imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER (sword hand), then swing: down = skill 1,")
-        imgui.text("up = skill 2, left or right = skill 3. The skills bar comes to the middle of the view.")
-        imgui.text("Right trigger / grip alone do nothing. Hold the LEFT GRIP = guard (shield).")
-        imgui.text("B (right) = quick skip.  Lean or step fast = also skip.  X (left) = pick up.")
-        imgui.text("Y (left): tap = recovery crystal. HOLD Y and move the LEFT HAND: left / up / right = item 1 / 2 / 3,")
-        imgui.text("down = recovery crystal. The circle turns blue, let go of Y = use it. Hold ~1 s = change item.")
-        imgui.text("Left stick fully forward = sprint.  A = jump.  Right stick click = lock-on.")
+        imgui.text("Swing the sword = attack (always light, always where you look).")
+        imgui.text("Hold the RIGHT GRIP = charge a Crush / heavy attack; let go or thrust to unleash it.")
+        imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then swing: up/down = skill 1, sideways = skill 2,")
+        imgui.text("right grip too (trigger + grip) and swing = skill 3. Trigger / grip alone do nothing else.")
+        imgui.text("Hold the LEFT GRIP = guard.  Lean or step fast = dodge.  X (left) = pick up / doors / talk.")
+        imgui.text("CONSUMABLES: hold the LEFT TRIGGER, flick the left stick left / up / right = item 1 / 2 / 3,")
+        imgui.text("down = recovery crystal, let go of the trigger = use it. Tap the trigger = crystal.")
+        imgui.text("Keep the stick pushed ~1 s = change that slot's item.")
+        imgui.text("Y = map.  Right stick click = lock-on (the game's own).  Left stick fully forward = sprint.")
         imgui.text("Full picture guide: claude.ai artifact 7KxQ169qnGBLq2HRWGd91i (open on PC / phone).")
-    end
-    if imgui.collapsing_header("First person lock") then
+    end    if imgui.collapsing_header("First person lock") then
         local fc, fv = imgui.checkbox("I am in a cutscene right now (force the lock off)", fp_force_cutscene)
         if fc then fp_force_cutscene = fv end
         local c, v = imgui.checkbox("Keep first person (not in cutscenes)", config.fp_lock)
@@ -704,12 +692,12 @@ local function draw_ui()
     end
     toggle("Detect gestures (buzz + log)", "enabled")
     toggle("SEND game input for gestures (switch on after testing)", "inject_input")
-    toggle("Grip/trigger never attack on their own (hold right grip + swing = heavy)", "block_attack_buttons")
+    toggle("Grip/trigger never attack on their own (only swinging attacks)", "block_attack_buttons")
     toggle("Face where I look before attacking", "face_view")
     toggle("Grip at the floor = pick up", "ground_pickup")
     toggle("Swap B and X (B = quick skip)", "swap_x_b")
     toggle("Swing direction tilts the stick (attack that way)", "direction_stick")
-    toggle("Left Y = recovery crystal", "consume_button")
+    toggle("Left trigger = consumables selector", "consume_button")
     toggle("Raising the left hand guards by itself", "guard_gesture")
     toggle("Left X = pick up AND open doors", "interact_both")
     toggle("Hand-at-mouth drinking", "drink_gesture")
@@ -726,10 +714,10 @@ local function draw_ui()
     slider("Point-at-floor angle (-1 = straight down)", "point_down", -1.0, -0.3)
     slider("Floor reach depth below headset (m)", "ground_depth", 0.6, 1.4)
     slider("Swing cooldown (s)", "swing_cooldown", 0.1, 1.0)
-    imgui.text(string.format("Left hand moved: %.2f sideways, %.2f up   selector: %s", lh_lat - con_ox, lh_up - con_oy, tostring(con_sel)))
-    slider("Selector: seconds Y is held before it appears", "consume_show", 0.1, 0.6)
+    imgui.text(string.format("Selector: %s", tostring(con_sel)))
+    slider("Selector: seconds the left trigger is held before it appears", "consume_show", 0.05, 0.6)
     slider("Selector: seconds on a slot to change its item", "consume_assign", 0.6, 3.0)
-    slider("Selector: how far to move the left hand (m)", "consume_move", 0.03, 0.2)
+    slider("Selector: how far to push the left stick (0..1)", "consume_flick", 0.3, 0.95)
     slider("Mouth radius (m)", "mouth_radius", 0.05, 0.30)
     slider("Mouth hold time (s)", "mouth_hold", 0.1, 2.0)
     imgui.separator()
