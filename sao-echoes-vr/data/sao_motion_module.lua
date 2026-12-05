@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 26
+local CONFIG_VERSION = 27
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,7 +28,8 @@ local defaults = {
     consume_assign = 1.2,        -- seconds the hand stays on one slot to open that slot's "change item" (long press)
     consume_flick = 0.6,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
     skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (stab forward)
-    crush_hold = 0.35,           -- seconds the right grip is held before it starts charging a Crush Attack (RT held)
+    crush_hold = 0.35,           -- seconds the right grip must be held before a swing becomes a Crush Attack
+    crush_charge = 0.6,          -- seconds the heavy button is held down by the swing (the charge), then released
     interact_both = true,        -- physical LEFT X presses the game's B (pick up) AND X (doors / talk) together
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
     consume_button = true,       -- LEFT TRIGGER = consumables selector (tap = recovery crystal); Y = map
@@ -151,7 +152,7 @@ local dir_frames, dir_x, dir_y = 0, 0, 0
 local ground_l, ground_r = false, false      -- hand is down at the floor
 local latch_l = false                         -- left hand went to the floor: not a belt reach until it comes back up
 local grip_l, grip_r = false, false
-local grip_since, crush_used, charging = nil, false, false
+local grip_since, crush_used, grip_ready = nil, false, false
 local shift_on, trig_r = false, false
 local skill_sel, skill_sel_until = nil, 0.0
 local rh_lat = 0.0                              -- right hand sideways of the head (m, head frame)
@@ -285,10 +286,12 @@ local function tick_inner(engine, delta)
             dir_x = (kind == "slash_left") and -1 or (kind == "slash_right") and 1 or 0
             dir_y = (kind == "thrust") and 1 or 0
             if dir_x == 0 and dir_y == 0 then dir_frames = 0 end
-            if charging then
-                -- Crush Attack: the heavy button has been held; letting go now unleashes it
-                crush_used = true
-                event("crush", "released by the swing")
+            if grip_ready then
+                -- Crush Attack: grip held, then a swing = hold the heavy button for the charge time, then release it
+                holds[config.buttons.heavy] = os.clock() + config.crush_charge
+                face_frames = 20
+                event("crush", "swing with the grip held")
+                haptic("right", 0.15, 0.9)
             elseif shift_on then
                 -- Sword Skills (right trigger held): vertical swing = skill 1, sideways swing = skill 2,
                 -- stab forward = skill 3
@@ -575,11 +578,9 @@ local function xinput(retval, user_index, state)
     -- Crush Attack: right grip held for a moment = hold the heavy button; release (swing or let go) = unleash
     local now = os.clock()
     if grip_held then grip_since = grip_since or now else grip_since = nil; crush_used = false end
-    local was_charging = charging
-    charging = grip_held and not shift and grip_since ~= nil and (now - grip_since) >= config.crush_hold and not crush_used
-    if charging then apply(config.buttons.heavy) end
-    if charging and not was_charging then event("crush", "charging"); haptic("right", 0.12, 0.5) end
-    if was_charging and not charging and not crush_used then event("crush", "released") end
+    local was_ready = grip_ready
+    grip_ready = grip_held and not shift and grip_since ~= nil and (now - grip_since) >= config.crush_hold
+    if grip_ready and not was_ready then event("crush", "ready: swing now"); haptic("right", 0.1, 0.5) end
 
     -- Skill mode: the sword-hand trigger holds the game's shift (left trigger) for us
     if trig_r then apply("LT") end
@@ -669,7 +670,8 @@ local function draw_ui()
     imgui.text("SAO motion controls (Quest 3)")
     if imgui.collapsing_header("How to play (controls)") then
         imgui.text("Swing the sword = attack (always light, always where you look).")
-        imgui.text("Hold the RIGHT GRIP = charge a Crush / heavy attack; let go or thrust to unleash it.")
+        imgui.text("Hold the RIGHT GRIP for a moment (a buzz tells you it is ready), then SWING = Crush Attack.")
+        imgui.text("Letting go of the grip without a swing does nothing.")
         imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then move the sword: up or down = skill 1,")
         imgui.text("sideways = skill 2, stab straight forward = skill 3. Trigger / grip alone do nothing else.")
         imgui.text("Hold the LEFT GRIP = guard.  Lean or step fast = dodge.  X (left) = pick up / doors / talk.")
