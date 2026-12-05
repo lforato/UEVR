@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 5
+local CONFIG_VERSION = 6
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -50,15 +50,15 @@ local defaults = {
     -- fallback_ax / fallback_ay : anchor used if the slot anchor cannot be read (0..1)
     rules = {
         -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
-        { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.11, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
         -- Health / stamina / soul gauges (top-left): mirror the minimap's distance from its edge.
-        { name = "player_gauges",    child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
-        { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        { name = "player_gauges",    child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.11, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.11, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
         -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
         -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
         -- corner so shrinking keeps the outer corner in place.
-        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.15,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.11, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.11,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
         { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
