@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 31
+local CONFIG_VERSION = 32
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -37,6 +37,7 @@ local defaults = {
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
     consume_button = true,       -- LEFT TRIGGER = consumables selector (tap = recovery crystal)
     drink_gesture = false,       -- hand-at-mouth drinking (off: it fired by accident)
+    cutscene_2d = true,          -- cutscenes play on a flat 2D screen in the game's own third-person camera (UEVR 2D screen mode)
     fp_lock = false,             -- keep the camera in first person (calibrate first, see overlay)
     fp_calibrated = false,
     fp_speed = 8.0,
@@ -418,10 +419,20 @@ local function detect_cutscene(pc, pawn, cam, dt)
                 end
             end
         end)
+        pcall(function() if why == nil and pc.bCinematicMode == true then why = "cinematic mode" end end)
+        pcall(function()
+            if why ~= nil then return end
+            local mc = uevr.api:find_uobject("Class /Script/MediaAssets.MediaPlayer")
+            if mc then
+                for _, o in ipairs(mc:get_objects_matching(false)) do
+                    if not string.find(o:get_full_name(), "Default__", 1, true) and o:IsPlaying() then why = "video playing"; break end
+                end
+            end
+        end)
         if fp_force_cutscene then why = "forced from the menu" end
         if why ~= nil then
             if cs_sticky <= 0.0 then debug_log("cutscene: first person lock off (" .. why .. ")") end
-            cs_sticky = 2.0; cs_reason = why
+            cs_sticky = 1.0; cs_reason = why
         end
     end
     return cs_sticky > 0.0
@@ -494,6 +505,7 @@ local function fp_tick(delta)
 end
 
 -- Shared flag for every module: the game is in a cutscene / not under the player's control
+local screen2d_on = false
 local function cutscene_probe(dt)
     local flag = false
     local ok = pcall(function()
@@ -505,6 +517,13 @@ local function cutscene_probe(dt)
         else flag = false end                   -- hero but no readable camera manager: do not guess
     end)
     _G.SAO_CUTSCENE = ok and flag or false
+    -- cutscenes: switch UEVR to its flat 2D screen mode so they look like on a normal monitor, and back afterwards
+    local want2d = config.cutscene_2d and _G.SAO_CUTSCENE
+    if want2d ~= screen2d_on then
+        screen2d_on = want2d
+        local okm, errm = pcall(function() vr.set_mod_value("VR_2DScreenMode", want2d and "true" or "false") end)
+        debug_log("cutscene screen: " .. (want2d and "2D flat screen ON" or "back to VR") .. (okm and "" or (" (failed: " .. tostring(errm) .. ")")))
+    end
     if _G.SAO_CUTSCENE then con_active, con_sel, lt_prev = false, nil, false; _G.SAO_CONSUME = nil; _G.SAO_SKILL = nil end
 end
 
@@ -734,6 +753,7 @@ local function draw_ui()
     toggle("Left trigger = consumables selector", "consume_button")
     toggle("Raising the left hand guards by itself", "guard_gesture")
     toggle("Hand-at-mouth drinking", "drink_gesture")
+    toggle("Cutscenes on a flat 2D screen (third person)", "cutscene_2d")
     toggle("Haptics", "haptics")
     toggle("Log gestures", "debug_log")
     local function slider(label, key, lo, hi)
