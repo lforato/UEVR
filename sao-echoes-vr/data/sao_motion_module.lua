@@ -32,14 +32,14 @@ local defaults = {
     x_hold = 0.3,                -- LEFT X: tap = items (game B), held this long = interact (doors / talk / checkpoints)
     skill_speed = 4.5,           -- UNUSED (kept for old configs): every attack uses swing_speed
     skill_sector = 50,           -- degrees either side of straight down (skill 1) / straight up (skill 2); the rest = skill 3
-    swing_speed = 4.5,           -- m/s needed for an attack swing
+    swing_speed = 6.0,           -- m/s needed for an attack swing (fires at swing_speed / eagerness)
     strong_speed = 4.5,          -- UNUSED (kept for old configs): every attack uses swing_speed
     swing_cooldown = 0.5,        -- UNUSED (kept for old configs): swings re-arm by speed (rearm_ratio) + rearm_gap
     rearm_ratio = 0.6,           -- a new attack is armed once the hand slows below this part of swing_speed (or reverses)
     rearm_gap = 0.1,             -- ... and at least this many seconds after the last attack
     attack_press = 0.15,
     eagerness = 1.2,             -- Attack eagerness: >1 = fires earlier (threshold / eagerness; acceleration onset too)
-    onset_accel = 30.0,          -- m/s^2: a hand already at 70% of the threshold and accelerating this hard fires now         -- seconds an attack button stays down (longer automatically when the game runs slow)
+    onset_accel = 45.0,          -- m/s^2: a hand already at 70% of the threshold and accelerating this hard fires now         -- seconds an attack button stays down (longer automatically when the game runs slow)
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
     direction_amount = 0.7,
@@ -321,7 +321,7 @@ local function swing_step(now, rp, hmd_r)
         local reversed = (bvx * swing.dvx + bvy * swing.dvy + bvz * swing.dvz) < 0.0
         if best < thr * (config.rearm_ratio or 0.6) or reversed then swing.armed = true end
     end
-    local onset = best >= thr or (best >= 0.7 * thr and accel >= (config.onset_accel or 30.0) / eager)
+    local onset = best >= thr or (best >= 0.85 * thr and accel >= (config.onset_accel or 45.0) / eager)
     if not (swing.armed and onset) then return false end
     if con_active then return false end                      -- consumables selector open: the hand is choosing
     if ispeed > 0.3 then bvx, bvy, bvz = ivx, ivy, ivz end   -- onset direction
