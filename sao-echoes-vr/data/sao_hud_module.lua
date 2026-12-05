@@ -446,6 +446,14 @@ local function apply_hand_offsets(state, offsets)
 end
 
 local weapon_cut = false
+local weapon_parts = {}     -- component address -> { obj, full, hand }: checked every 0.25 s
+local weapon_check = 0.0
+local weapon_reason = "start"
+local function wvalid(o)    -- (valid() is defined further down the file)
+    if o == nil then return false end
+    local ok, r = pcall(function() return UEVR_UObjectHook.exists(o) end)
+    return ok and r == true
+end
 local count_attached = 0
 local weapon_dirty = false -- set when the offsets change in the overlay: re-apply to attached parts
 local function weapon_tick(delta)
@@ -456,6 +464,7 @@ local function weapon_tick(delta)
             local hook = get_hook()
             if hook then pcall(function() hook.remove_all_motion_controller_states() end) end
             weapon_attached = {}
+            weapon_parts = {}
             weapon_status = "off"
             log_line("[sao_weapon] disabled, hand attachments removed")
         end
@@ -469,16 +478,47 @@ local function weapon_tick(delta)
             local hook = get_hook()
             if hook then pcall(function() hook.remove_all_motion_controller_states() end) end
             weapon_attached = {}
+            weapon_parts = {}
             weapon_status = "paused (cutscene)"
             log_line("[sao_weapon] cutscene: hand attachments removed")
         end
         return
     elseif weapon_cut then
         weapon_cut = false
-        weapon_timer = 99.0
+        weapon_timer = 99.0                       -- re-attach at once after the cutscene
+        weapon_reason = "cutscene ended"
+        log_line("[sao_weapon] cutscene over: re-attaching now")
     end
     weapon_timer = weapon_timer + delta
-    if weapon_timer < ((count_attached or 0) >= 2 and 5.0 or 2.0) and not weapon_dirty then return end
+    -- every 0.25 s: are the attached parts still alive and drawn? (cheap: a handful of components)
+    weapon_check = weapon_check + delta
+    local need_rescan = false
+    if weapon_check >= 0.25 then
+        weapon_check = 0.0
+        for addr, part in pairs(weapon_parts) do
+            if not wvalid(part.obj) then
+                weapon_parts[addr] = nil; weapon_attached[addr] = nil; need_rescan = true
+                log_line("[sao_weapon] LOST " .. part.full .. " (component destroyed: respawn / re-equip / level change) - rescanning")
+            else
+                local hidden = false
+                pcall(function() if part.obj:call("IsVisible") == false then hidden = true end end)
+                pcall(function() if part.obj.bHiddenInGame == true then hidden = true end end)
+                pcall(function() local o = part.obj:call("GetOwner"); if o ~= nil and o.bHidden == true then hidden = true; part.owner = o end end)
+                if hidden then
+                    pcall(function() part.obj:call("SetVisibility", true, false) end)
+                    pcall(function() part.obj:call("SetHiddenInGame", false, false) end)
+                    pcall(function() if part.owner ~= nil and wvalid(part.owner) then part.owner:call("SetActorHiddenInGame", false) end end)
+                    part.unhid = (part.unhid or 0) + 1
+                    if part.unhid <= 3 or part.unhid % 50 == 0 then
+                        log_line("[sao_weapon] " .. part.full .. " was hidden by the game: shown again (" .. part.unhid .. "x)")
+                    end
+                end
+            end
+        end
+    end
+    -- full rescan: at once after a loss / cutscene, every 1 s while fewer than 2 parts are attached, else every 5 s
+    local interval = ((count_attached or 0) >= 2) and 5.0 or 1.0
+    if weapon_timer < interval and not weapon_dirty and not need_rescan then return end
     weapon_timer = 0.0
 
     local hook = get_hook()
@@ -508,7 +548,10 @@ local function weapon_tick(delta)
                         end)
                         if ok then
                             weapon_attached[addr] = true
-                            log_line("[sao_weapon] attached " .. full .. " to hand " .. target.hand)
+                            weapon_parts[addr] = { obj = obj, full = full, hand = target.hand }
+                            pcall(function() obj:call("SetVisibility", true, false) end)
+                            pcall(function() obj:call("SetHiddenInGame", false, false) end)
+                            log_line("[sao_weapon] attached " .. full .. " to hand " .. target.hand .. " (" .. weapon_reason .. ")")
                         else
                             log_once("weapon_err_" .. addr, "[sao_weapon] attach failed for " .. full .. ": " .. tostring(err))
                         end
@@ -519,7 +562,9 @@ local function weapon_tick(delta)
         end
     end
     weapon_dirty = false
+    weapon_reason = "rescan"
     weapon_status = string.format("%d part(s) attached", count)
+    if count < (count_attached or 0) then log_line(string.format("[sao_weapon] only %d part(s) found now (was %d): rescanning every 1 s", count, count_attached)) end
     count_attached = count
 end
 -- ---------------------------------------------------------------------------
