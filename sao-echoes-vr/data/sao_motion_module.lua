@@ -59,6 +59,8 @@ local defaults = {
     fp_pin = true,               -- primary: pin the view to the head in UEVR's stereo view hook (fallback: camera offsets)
     fp_eye_forward = 12.0,       -- cm in front of the head bone (so the hero's own head is behind the camera)
     fp_eye_up = 6.0,             -- cm above the head bone
+    fp_cut_forward = 28.0,       -- cutscenes: cm in front of the head bone (the hero's head is shown there, stay outside it)
+    fp_cut_up = 6.0,             -- cutscenes: cm above the head bone
     fp_cutscene_yaw = true,      -- while the game looks through another camera (cutscenes / talk), keep the view direction steady
     fp_yaw_sign = 1,             -- flip (-1) if cutscene cameras turn your view the WRONG way twice as fast
     fp_cut_roomscale_off = true, -- cutscenes: UEVR roomscale movement off (it moved the sequence-driven hero, which
@@ -939,14 +941,15 @@ local function pin_apply(position, rotation)
         pin.frozen_yaw = nil
     end
     local r = math.rad(yaw)
-    local ox = px + math.cos(r) * config.fp_eye_forward
-    local oy = py + math.sin(r) * config.fp_eye_forward
+    local fwd = pin.cutscene and (config.fp_cut_forward or 28.0) or config.fp_eye_forward
+    local ox = px + math.cos(r) * fwd
+    local oy = py + math.sin(r) * fwd
     if pin.cutscene and config.fp_mirror_fix and finite(head.lat) then
         -- UEVR adds lat * scale along the view's right afterwards: pre-subtract twice that = mirrored
         local k = -2.0 * head.lat * head.scale
         ox, oy = ox - math.sin(r) * k, oy + math.cos(r) * k
     end
-    local oz = pz + config.fp_eye_up
+    local oz = pz + (pin.cutscene and (config.fp_cut_up or 6.0) or config.fp_eye_up)
     position.x, position.y, position.z = ox, oy, oz
     rotation.x, rotation.y, rotation.z = 0.0, yaw, 0.0
     pin.out_x, pin.out_y, pin.out_z, pin.out_yaw = ox, oy, oz, yaw
@@ -1341,6 +1344,8 @@ local function draw_ui()
     end
     slider("Eyes in front of the head bone (cm)", "fp_eye_forward", -10.0, 40.0)
     slider("Eyes above the head bone (cm)", "fp_eye_up", -30.0, 30.0)
+    slider("Cutscenes: eyes in front of the head bone (cm)", "fp_cut_forward", 0.0, 80.0)
+    slider("Cutscenes: eyes above the head bone (cm)", "fp_cut_up", -30.0, 30.0)
     imgui.separator()
     toggle("Read the controllers (gestures)", "enabled")
     toggle("Send game input for gestures", "inject_input")
