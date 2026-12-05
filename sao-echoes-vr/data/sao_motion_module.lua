@@ -27,7 +27,7 @@ local defaults = {
     consume_show = 0.15,         -- seconds the LEFT TRIGGER must be held before the selector appears (a shorter tap = recovery crystal)
     consume_assign = 1.2,        -- seconds the hand stays on one slot to open that slot's "change item" (long press)
     consume_flick = 0.6,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
-    skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (right grip + swing)
+    skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (stab forward)
     crush_hold = 0.35,           -- seconds the right grip is held before it starts charging a Crush Attack (RT held)
     interact_both = true,        -- physical LEFT X presses the game's B (pick up) AND X (doors / talk) together
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
@@ -291,11 +291,11 @@ local function tick_inner(engine, delta)
                 event("crush", "released by the swing")
             elseif shift_on then
                 -- Sword Skills (right trigger held): vertical swing = skill 1, sideways swing = skill 2,
-                -- any swing with the right grip also held = skill 3
+                -- stab forward = skill 3
                 local n
-                if grip_r then n = 3
-                elseif kind == "overhead" or kind == "upswing" then n = 1
-                elseif kind == "slash_left" or kind == "slash_right" then n = 2 end
+                if kind == "overhead" or kind == "upswing" then n = 1
+                elseif kind == "slash_left" or kind == "slash_right" then n = 2
+                elseif kind == "thrust" then n = 3 end
                 dir_frames = 0
                 if n then
                     skill_sel, skill_sel_until = n, os.clock() + 0.7
@@ -670,8 +670,8 @@ local function draw_ui()
     if imgui.collapsing_header("How to play (controls)") then
         imgui.text("Swing the sword = attack (always light, always where you look).")
         imgui.text("Hold the RIGHT GRIP = charge a Crush / heavy attack; let go or thrust to unleash it.")
-        imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then swing: up/down = skill 1, sideways = skill 2,")
-        imgui.text("right grip too (trigger + grip) and swing = skill 3. Trigger / grip alone do nothing else.")
+        imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then move the sword: up or down = skill 1,")
+        imgui.text("sideways = skill 2, stab straight forward = skill 3. Trigger / grip alone do nothing else.")
         imgui.text("Hold the LEFT GRIP = guard.  Lean or step fast = dodge.  X (left) = pick up / doors / talk.")
         imgui.text("CONSUMABLES: hold the LEFT TRIGGER, flick the left stick left / up / right = item 1 / 2 / 3,")
         imgui.text("down = recovery crystal, let go of the trigger = use it. Tap the trigger = crystal.")
