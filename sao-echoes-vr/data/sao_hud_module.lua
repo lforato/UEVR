@@ -25,14 +25,14 @@ local defaults = {
     config_version = CONFIG_VERSION,
     -- General margin from each screen edge, as a fraction of the UI width / height.
     margin_x = 0.08,
-    margin_y = 0.06,
+    margin_y = 0.035,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
     -- Weapon / shield in the hands (UEVR object hook). Off until switched on in the overlay.
     weapons = {
         enabled = false,
-        right = { rot_x = 0.0, rot_y = 0.0, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- weapon, degrees / UE units
-        left  = { rot_x = 0.0, rot_y = 0.0, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- shield
+        right = { rot_x = 68.625, rot_y = 124.875, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- weapon, degrees / UE units (tuned in headset)
+        left  = { rot_x = 5.625, rot_y = 34.875, rot_z = 60.75, loc_x = 0.001, loc_y = 2.062, loc_z = -0.375 }, -- shield (tuned in headset)
     },
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
@@ -81,8 +81,8 @@ local defaults = {
         { name = "system_notice",    nudge_px = 30, child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.03,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
         -- Character conversation windows sat too far right: shift them left (anchor unreadable, so fixed only).
-        { name = "dialogue_message", nudge_px = -30, toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
-        { name = "dialogue_window",  nudge_px = -30, toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_message", nudge_px = -30, scale = 0.8, pivot_x = 0.0, pivot_y = 0.0, toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_window",  nudge_px = -30, scale = 0.8, pivot_x = 0.0, pivot_y = 0.0, toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
     },
 }
 
@@ -119,6 +119,8 @@ local vector2d_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.
 local logged_once = {}
 local seen_names = {}
 local errors_logged = 0
+local skill_slots = {}    -- 1,2,3 -> the skill button widgets of the skills HUD (shift + RB / RT / A)
+local consume_slots = {}  -- 1 left, 2 up, 3 right, 4 down -> the circle widgets of the consumables HUD
 local anchor_cache = {} -- widget address -> { ax, ay, ok }
 local status = { scanned = 0, cockpit = 0, moved = 0, anchors_ok = 0, anchors_failed = 0, matches = {} }
 
@@ -152,6 +154,13 @@ local function ui_size()
         return w, h
     end
     return 1920, 1080
+end
+
+local linear_color_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.LinearColor")
+local function make_color(r, g, b, a)
+    local c = StructObject.new(linear_color_struct)
+    c.R = r; c.G = g; c.B = b; c.A = a
+    return c
 end
 
 local function make_vec2(x, y)
@@ -340,7 +349,22 @@ local function process_widget(widget, full, w, h)
     dy = dy - comp * (1.0 - cached.ay)
 
     if rule and rule.keep_vertical then dy = 0.0 end -- keep the game's own vertical position
-    apply_scale(widget, rule, name)
+    local scale_rule = rule
+    local sel_state = rawget(_G, "SAO_CONSUME")
+    if rule and rule.name == "consumables" and sel_state and sel_state.active then
+        -- quick-use selector open: bring the consumables widget to the middle of the view, bigger
+        local ui = config.consume_ui or {}
+        dx = dx + (ui.dx or 0.25) * w
+        dy = dy - (ui.dy or 0.28) * h
+        scale_rule = { scale = ui.scale or 2.0, pivot_x = rule.pivot_x, pivot_y = rule.pivot_y }
+    end
+    if rule and rule.name == "consumables" then
+        -- the consumables bar is only visible while the consumable button is held
+        local shown = (sel_state ~= nil and sel_state.active == true) and 1.0 or 0.0
+        local okv = pcall(function() widget:SetRenderOpacity(shown) end)
+        if not okv then pcall(function() widget:call("SetRenderOpacity", shown) end) end
+    end
+    apply_scale(widget, scale_rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
         if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
@@ -374,6 +398,17 @@ local function scan()
                 log_once("cockpit", "[sao_hud] live cockpit found")
             end
 
+            local sk_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.KeyAssign_(%w+)$")
+            if sk_name then
+                local n = (sk_name == "VirtualRightTop" and 1) or (sk_name == "VirtualRightBottom" and 2) or (sk_name == "Bottom" and 3) or nil
+                if n then skill_slots[n] = widget end
+            end
+            local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
+            if slot_name then
+                local n = (slot_name == "Left" and 1) or (slot_name == "UP" and 2) or (slot_name == "Right" and 3) or (slot_name == "Down" and 4) or nil
+                if n then consume_slots[n] = widget end
+            end
+
             local ok, err = pcall(process_widget, widget, full, w, h)
             if not ok then log_error("process_widget", err) end
         end
@@ -402,6 +437,7 @@ local function apply_hand_offsets(state, offsets)
     state:set_location_offset(Vector3f.new(offsets.loc_x, offsets.loc_y, offsets.loc_z))
 end
 
+local weapon_cut = false
 local weapon_dirty = false -- set when the offsets change in the overlay: re-apply to attached parts
 local function weapon_tick(delta)
     local wc = config.weapons
@@ -417,6 +453,21 @@ local function weapon_tick(delta)
         return
     end
     weapon_was_enabled = true
+    if _G.SAO_CUTSCENE then
+        -- cutscene: hands off, the sword and shield go back to the game's own animation
+        if not weapon_cut then
+            weapon_cut = true
+            local hook = get_hook()
+            if hook then pcall(function() hook.remove_all_motion_controller_states() end) end
+            weapon_attached = {}
+            weapon_status = "paused (cutscene)"
+            log_line("[sao_weapon] cutscene: hand attachments removed")
+        end
+        return
+    elseif weapon_cut then
+        weapon_cut = false
+        weapon_timer = 99.0
+    end
     weapon_timer = weapon_timer + delta
     if weapon_timer < 1.5 and not weapon_dirty then return end
     weapon_timer = 0.0
@@ -556,7 +607,60 @@ local function discover_input(delta)
     end
 end
 local elapsed = 0.0
+-- Quick-use selector (driven by the motion module through the SAO_CONSUME global)
+local consume_prev_active, consume_prev_sel, consume_prev_assigned = false, nil, false
+local function tint_circle(n, r, g, b)
+    local wdg = consume_slots[n]
+    if wdg then pcall(function() wdg:call("SetColorAndOpacity", make_color(r, g, b, 1.0)) end) end
+end
+local function consume_visual()
+    local c = rawget(_G, "SAO_CONSUME")
+    local active = c ~= nil and c.active == true
+    local sel = active and c.sel or nil
+    local assigned = active and c.assigned == true
+    if active ~= consume_prev_active then
+        consume_prev_active = active
+        consume_prev_sel, consume_prev_assigned = -1, false
+        elapsed = SCAN_INTERVAL
+        if not active then for n = 1, 4 do tint_circle(n, 1.0, 1.0, 1.0) end end
+    end
+    if active and (sel ~= consume_prev_sel or assigned ~= consume_prev_assigned) then
+        consume_prev_sel, consume_prev_assigned = sel, assigned
+        for n = 1, 4 do
+            if n == sel and assigned then tint_circle(n, 0.3, 1.0, 0.45)
+            elseif n == sel then tint_circle(n, 0.2, 0.55, 1.0)
+            else tint_circle(n, 0.5, 0.5, 0.5) end
+        end
+    end
+end
+
+local skill_prev_active, skill_prev_sel = false, -1
+local function tint_skill(n, r, g, b)
+    local wdg = skill_slots[n]
+    if wdg then pcall(function() wdg:call("SetColorAndOpacity", make_color(r, g, b, 1.0)) end) end
+end
+local function skill_visual()
+    local c = rawget(_G, "SAO_SKILL")
+    local active = c ~= nil and c.active == true
+    local sel = active and c.sel or nil
+    if active ~= skill_prev_active then
+        skill_prev_active, skill_prev_sel = active, -1
+        elapsed = SCAN_INTERVAL
+        if not active then for n = 1, 3 do tint_skill(n, 1.0, 1.0, 1.0) end end
+    end
+    if active and sel ~= skill_prev_sel then
+        skill_prev_sel = sel
+        for n = 1, 3 do
+            if n == sel then tint_skill(n, 0.2, 0.55, 1.0) else tint_skill(n, 0.5, 0.5, 0.5) end
+        end
+    end
+end
+
 local function tick(engine, delta)
+    local oks, errs = pcall(skill_visual)
+    if not oks then log_error("skill_visual", errs) end
+    local okc, errc = pcall(consume_visual)
+    if not okc then log_error("consume_visual", errc) end
     local okd, errd = pcall(discover_player, delta)
     if not okd then log_error("discover_player", errd) end
     local oki, erri = pcall(discover_input, delta)
@@ -584,6 +688,19 @@ local function draw_ui()
     imgui.text("Status: " .. weapon_status)
     for _, hand in ipairs({ { "right", "Weapon" }, { "left", "Shield" } }) do
         local o = config.weapons[hand[1]]
+        imgui.text(hand[2] .. ": press until it points the right way, then fine-tune")
+        for _, ax in ipairs({ "rot_x", "rot_y", "rot_z" }) do
+            if imgui.button(hand[2] .. " " .. ax .. " +90##b_" .. hand[1] .. ax) then
+                local v = (o[ax] or 0) + 90
+                if v > 180 then v = v - 360 end
+                o[ax] = v; weapon_dirty = true; save_config()
+            end
+            imgui.same_line()
+        end
+        if imgui.button("Reset " .. hand[2] .. "##r_" .. hand[1]) then
+            for _, k in ipairs({ "rot_x", "rot_y", "rot_z", "loc_x", "loc_y", "loc_z" }) do o[k] = 0.0 end
+            weapon_dirty = true; save_config()
+        end
         for _, f in ipairs({ { "rot_x", "rot X", -180, 180 }, { "rot_y", "rot Y", -180, 180 }, { "rot_z", "rot Z", -180, 180 }, { "loc_x", "move X", -30, 30 }, { "loc_y", "move Y", -30, 30 }, { "loc_z", "move Z", -30, 30 } }) do
             local c, v = imgui.slider_float(hand[2] .. " " .. f[2] .. "##w_" .. hand[1] .. f[1], o[f[1]], f[3], f[4])
             if c then o[f[1]] = v; weapon_dirty = true; save_config() end
