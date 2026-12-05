@@ -367,6 +367,13 @@ local function process_widget(widget, full, w, h)
         local okv = pcall(function() widget:SetRenderOpacity(shown) end)
         if not okv then pcall(function() widget:call("SetRenderOpacity", shown) end) end
     end
+    if rule and rule.name == "skills" then
+        -- the sword-skill circles are only visible while the right trigger is held
+        local sk = rawget(_G, "SAO_SKILL")
+        local shown = (sk ~= nil and sk.active == true) and 1.0 or 0.0
+        local okv = pcall(function() widget:SetRenderOpacity(shown) end)
+        if not okv then pcall(function() widget:call("SetRenderOpacity", shown) end) end
+    end
     apply_scale(widget, scale_rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
