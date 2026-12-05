@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 1
+local CONFIG_VERSION = 2
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -31,9 +31,10 @@ local defaults = {
     mouth_forward = 0.07,    -- ... and metres in front of it
     guard_height = 0.12,     -- left hand must be within this many metres of head height ...
     guard_reach = 0.20,      -- ... and at least this far in front of the headset
+    reach_depth = 0.55,      -- left hand this far below the headset (and to the left) = reaching for the consumables belt
     press_frames = 4,        -- how many input frames a gesture button is held
     -- Gamepad button for each action (A B X Y LB RB LT RT DPAD_UP DPAD_DOWN DPAD_LEFT DPAD_RIGHT L3 R3)
-    buttons = { light = "X", heavy = "Y", item = "DPAD_DOWN", guard = "LT" },
+    buttons = { light = "X", heavy = "Y", item = "DPAD_DOWN", guard = "LT", belt = "" }, -- belt: button that opens the consumables bar ("" = detect only)
 }
 
 local function read_text(path)
@@ -104,7 +105,8 @@ local guard_on = false
 local pending = {}   -- button name -> frames left to hold
 local last_speed = 0.0
 local last_event = "-"
-local counters = { swing = 0, drink = 0, guard = 0 }
+local reach_on = false
+local counters = { swing = 0, drink = 0, guard = 0, reach = 0 }
 
 local function haptic(hand, duration, amplitude)
     if not config.haptics then return end
@@ -183,6 +185,13 @@ local function tick_inner(engine, delta)
         mouth_fired = false
     end
 
+    -- Reach down: left hand low near the left hip = consumables belt ------------------
+    local reaching = (hmd_p.y - lp.y) > config.reach_depth and not at_mouth
+    if reaching ~= reach_on then
+        reach_on = reaching
+        if reaching then event("reach", "belt"); haptic("left", 0.1, 0.5) else debug_log("reach released") end
+    end
+
     -- Guard: left hand raised in front of the face --------------------------
     local fx, _, fz = rotate(hmd_r, 0, 0, -1)
     local ahead = (lp.x - hmd_p.x) * fx + (lp.z - hmd_p.z) * fz
@@ -231,6 +240,7 @@ local function xinput(retval, user_index, state)
         pending[name] = (frames > 1) and (frames - 1) or nil
     end
     if guard_on and config.buttons.guard then apply(config.buttons.guard) end
+    if reach_on and config.buttons.belt and config.buttons.belt ~= "" then apply(config.buttons.belt) end
 end
 
 local function draw_ui()
