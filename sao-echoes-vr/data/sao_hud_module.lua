@@ -122,7 +122,14 @@ local logged_once = {}
 local seen_names = {}
 local errors_logged = 0
 local skill_keys, skill_icons, skill_icons2, skill_sk = {}, {}, {}, {}   -- per skill: key widget, glyph Image, skill-icon widget
+local apply_consume_arrows   -- defined further down (needs the texture helpers)
+local consume_g1, consume_g2, consume_orig, consume_arrows_on = {}, {}, {}, false   -- DPad-guide glyph images by position name
 local skill_slots = {}    -- 1,2,3 -> the skill button widgets of the skills HUD (shift + RB / RT / A)
+-- all six slots of the game's skill HUD, by position name; the three used by the gestures are the first three EQUIPPED ones
+local SLOT_ORDER = { "VirtualRightTop", "VirtualRightBottom", "Bottom", "Right", "Left", "Top" }
+local SLOT_BUTTON = { VirtualRightTop = "RB", VirtualRightBottom = "RT", Bottom = "A", Right = "B", Left = "X", Top = "Y" }
+local skill_key_by, skill_sk_by, skill_img_by, skill_g1_by, skill_g2_by = {}, {}, {}, {}, {}
+local skill_order = {}       -- slot names in use, in gesture order
 local consume_slots = {}  -- 1 left, 2 up, 3 right, 4 down -> the circle widgets of the consumables HUD
 local anchor_cache = {} -- widget address -> { ax, ay, ok }
 local status = { scanned = 0, cockpit = 0, moved = 0, anchors_ok = 0, anchors_failed = 0, matches = {} }
@@ -408,24 +415,22 @@ local function scan()
                 log_once("cockpit", "[sao_hud] live cockpit found")
             end
 
-            local sk_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.KeyAssign_(%w+)$")
-            if sk_name then
-                local n = (sk_name == "VirtualRightTop" and 1) or (sk_name == "VirtualRightBottom" and 2) or (sk_name == "Bottom" and 3) or nil
-                if n then skill_slots[n] = widget; skill_keys[n] = widget end
-            end
-            local fb = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.(%a+_?%a*)$")
-            local fbn = fb and ((fb == "SkillIcon_VirtualRightTop" and 1) or (fb == "SkillIcon_VirtualRightBottom" and 2) or (fb == "SkillIcon_Bottom" and 3)) or nil
-            if fbn then skill_sk[fbn] = widget end
-            local gl = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIcon%.WidgetTree_%d+%.Icon$")
-            if gl then
-                local gn = (gl == "VirtualRightTop" and 1) or (gl == "VirtualRightBottom" and 2) or (gl == "Bottom" and 3) or nil
-                if gn then skill_icons[gn] = widget end
-            end
-            local gl2 = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
-            if gl2 then
-                local gn2 = (gl2 == "VirtualRightTop" and 1) or (gl2 == "VirtualRightBottom" and 2) or (gl2 == "Bottom" and 3) or nil
-                if gn2 then skill_icons2[gn2] = widget end
-            end
+            local fbt = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.(.+)$")
+            if fbt then
+                local nm = fbt:match("^KeyAssign_(%a+)$")
+                if nm then skill_key_by[nm] = widget end
+                nm = fbt:match("^SkillIcon_(%a+)$")
+                if nm then skill_sk_by[nm] = widget end
+                nm = fbt:match("^SkillIcon_(%a+)%.WidgetTree_%d+%.SkillIconImage$")
+                if nm then skill_img_by[nm] = widget end
+                nm = fbt:match("^KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIcon%.WidgetTree_%d+%.Icon$")
+                if nm then skill_g1_by[nm] = widget end
+                nm = fbt:match("^KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
+                if nm then skill_g2_by[nm] = widget end
+            end            local dg = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIcon%.WidgetTree_%d+%.Icon$")
+            if dg then consume_g1[dg] = widget end
+            local dg2 = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
+            if dg2 then consume_g2[dg2] = widget end
             local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
             if slot_name then
                 local n = (slot_name == "Left" and 1) or (slot_name == "UP" and 2) or (slot_name == "Right" and 3) or (slot_name == "Down" and 4) or nil
@@ -646,7 +651,9 @@ local function consume_visual()
         consume_prev_sel, consume_prev_assigned = -1, false
         elapsed = SCAN_INTERVAL
         if not active then for n = 1, 4 do tint_circle(n, 1.0, 1.0, 1.0) end end
+        pcall(apply_consume_arrows, active)
     end
+    if active and not consume_arrows_on then pcall(apply_consume_arrows, true) end
     if active then elapsed = math.max(elapsed, SCAN_INTERVAL - 0.15) end   -- keep re-asserting the show / position while it is open
     if active and (sel ~= consume_prev_sel or assigned ~= consume_prev_assigned) then
         consume_prev_sel, consume_prev_assigned = sel, assigned
@@ -749,7 +756,73 @@ local function apply_arrows(on)
             end
         end)
     end
+    -- the skill slots that are not in use stay hidden while the skills show
+    local used = {}
+    for _, nm in ipairs(skill_order) do used[nm] = true end
+    for _, nm in ipairs(SLOT_ORDER) do
+        if not used[nm] then
+            for _, w in ipairs({ skill_sk_by[nm], skill_key_by[nm] }) do
+                pcall(function() w:call("SetRenderOpacity", on and 0.0 or 1.0) end)
+            end
+        end
+    end
     arrows_on = on and (arrow ~= nil or dot ~= nil)
+end
+-- the consumable circles show the left-stick direction to flick instead of the D-pad glyphs
+local CONSUME_ANGLE = { Left = 180, UP = -90, Right = 0, Down = 90 }
+apply_consume_arrows = function(on)
+    local c = config.skill_arrows
+    local tex = on and c.enabled and find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1]) or nil
+    for nm, ang in pairs(CONSUME_ANGLE) do
+        for _, icon in ipairs({ consume_g1[nm], consume_g2[nm] }) do
+            pcall(function()
+                if tex then
+                    if consume_orig[icon] == nil then consume_orig[icon] = icon.Brush.ResourceObject or false end
+                    icon:call("SetBrushFromTexture", tex, false)
+                    icon:call("SetRenderTransformAngle", ang + c.base_angle)
+                    icon:call("SetRenderScale", make_vec2(c.scale, c.scale))
+                elseif consume_orig[icon] then
+                    icon:call("SetBrushFromTexture", consume_orig[icon], false)
+                    icon:call("SetRenderTransformAngle", 0.0)
+                    icon:call("SetRenderScale", make_vec2(1.0, 1.0))
+                    consume_orig[icon] = nil
+                end
+            end)
+        end
+    end
+    consume_arrows_on = tex ~= nil
+end
+local function rebuild_skill_slots()
+    -- equipped = the slot''s skill image is not collapsed (Collapsed == 1)
+    local equipped = {}
+    for _, nm in ipairs(SLOT_ORDER) do
+        local img = skill_img_by[nm]
+        local vis = nil
+        if img then pcall(function() vis = img:GetVisibility() end) end
+        if img ~= nil and vis ~= nil and vis ~= 1 and vis ~= 2 then equipped[#equipped + 1] = nm end
+    end
+    if #equipped == 0 then equipped = { "VirtualRightTop", "VirtualRightBottom", "Bottom" } end
+    local order = {}
+    for i = 1, math.min(3, #equipped) do order[i] = equipped[i] end
+    local changed = #order ~= #skill_order
+    for i = 1, #order do if order[i] ~= skill_order[i] then changed = true end end
+    if changed then
+        if arrows_on then apply_arrows(false) end
+        skill_order = order
+        for i = 1, 3 do
+            local nm = order[i]
+            skill_keys[i] = nm and skill_key_by[nm] or nil
+            skill_slots[i] = skill_keys[i]
+            skill_sk[i] = nm and skill_sk_by[nm] or nil
+            skill_icons[i] = nm and skill_g1_by[nm] or nil
+            skill_icons2[i] = nm and skill_g2_by[nm] or nil
+        end
+        skill_pos = {}
+        local buttons = {}
+        for i = 1, #order do buttons[i] = SLOT_BUTTON[order[i]] end
+        _G.SAO_SKILLMAP = buttons
+        log_line("[sao_hud] skill slots in use: " .. table.concat(order, ", ") .. "  (buttons " .. table.concat(buttons, ", ") .. ")")
+    end
 end
 local skill_prev_active, skill_prev_sel = false, -1
 local function tint_skill(n, r, g, b)
@@ -778,6 +851,8 @@ end
 local function tick(engine, delta)
     local okr, errr = pcall(skill_row_layout)
     if not okr then log_error("skill_row", errr) end
+    local okb, errb = pcall(rebuild_skill_slots)
+    if not okb then log_error("rebuild_skill_slots", errb) end
     local oks, errs = pcall(skill_visual)
     if not oks then log_error("skill_visual", errs) end
     local okc, errc = pcall(consume_visual)
