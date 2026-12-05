@@ -89,7 +89,7 @@ local vr = uevr.params.vr
 local function read_pose(index)
     local p = UEVR_Vector3f.new()
     local r = UEVR_Quaternionf.new()
-    vr:get_pose(index, p, r)
+    vr.get_pose(index, p, r)
     return p, r
 end
 
@@ -109,7 +109,7 @@ local counters = { swing = 0, drink = 0, guard = 0 }
 local function haptic(hand, duration, amplitude)
     if not config.haptics then return end
     pcall(function()
-        local src = (hand == "right") and vr:get_right_joystick_source() or vr:get_left_joystick_source()
+        local src = (hand == "right") and vr.get_right_joystick_source() or vr.get_left_joystick_source()
         vr.trigger_haptic_vibration(0.0, duration, 1.0, amplitude, src)
     end)
 end
@@ -139,13 +139,14 @@ local function classify_swing(vx, vy, vz, hmd_rot)
     return lat >= 0 and "slash_right" or "slash_left"
 end
 
-local function tick(engine, delta)
+local failures, tripped = 0, false
+local function tick_inner(engine, delta)
     if not config.enabled or delta <= 0 then return end
-    if not vr:is_hmd_active() then return end
+    if not vr.is_hmd_active() then return end
 
-    local hmd_p, hmd_r = read_pose(vr:get_hmd_index())
-    local rp = read_pose(vr:get_right_controller_index())
-    local lp = read_pose(vr:get_left_controller_index())
+    local hmd_p, hmd_r = read_pose(vr.get_hmd_index())
+    local rp = read_pose(vr.get_right_controller_index())
+    local lp = read_pose(vr.get_left_controller_index())
 
     swing_cooldown = math.max(0.0, swing_cooldown - delta)
 
@@ -192,6 +193,19 @@ local function tick(engine, delta)
     end
 end
 
+local function tick(engine, delta)
+    if tripped then return end
+    local ok, err = pcall(tick_inner, engine, delta)
+    if not ok then
+        failures = failures + 1
+        log_line("[sao_motion] error " .. failures .. ": " .. tostring(err))
+        if failures >= 3 then
+            tripped = true
+            log_line("[sao_motion] too many errors - motion controls switched OFF for this session")
+        end
+    end
+end
+
 -- Called by the loader for every XInput state read
 local BUTTONS = {
     A = "XINPUT_GAMEPAD_A", B = "XINPUT_GAMEPAD_B", X = "XINPUT_GAMEPAD_X", Y = "XINPUT_GAMEPAD_Y",
@@ -202,7 +216,7 @@ local BUTTONS = {
 }
 
 local function xinput(retval, user_index, state)
-    if not config.inject_input then return end
+    if tripped or not config.inject_input then return end
     local pad = state.Gamepad
     local function apply(name)
         if name == "LT" then pad.bLeftTrigger = 255
