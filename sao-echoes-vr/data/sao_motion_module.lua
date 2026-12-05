@@ -30,6 +30,7 @@ local defaults = {
     x_hold = 0.3,                -- LEFT X: tap = items (game B), held this long = interact (doors / talk / checkpoints)
     skill_speed = 2.2,           -- m/s needed for a skill swing (right trigger held)
     swing_speed = 4.5,           -- m/s needed for an attack swing
+    strong_speed = 7.2,          -- m/s needed (with the right grip held) for a STRONG attack: clearly faster than a normal swing
     swing_cooldown = 0.5,
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
@@ -332,8 +333,8 @@ local function tick_inner(delta)
                 haptic("right", 0.15, 0.9)
                 grip_since = os.clock() + 999          -- one charged attack per grip hold
                 grip_ready = false
-            elseif grip_held then
-                event("heavy", "grip + swing")
+            elseif grip_held and last_speed >= (config.strong_speed or 7.2) then
+                event("heavy", string.format("grip + fast swing %.1f m/s", last_speed))
                 press(config.buttons.heavy)
             else
                 press(config.buttons.light)
@@ -416,41 +417,43 @@ end
 -- gameplay yaw while another camera is in use. Pitch / roll 0 (HMD only; VR_DecoupledPitch stays true).
 -- UEVR callbacks cannot be removed, so the callback is registered ONCE per game session (guarded by a
 -- global) and only calls _G.SAO_CAM_PIN_FN, which each (re)loaded version of this module replaces.
-local pin = { last = nil, last_t = -10.0, ok_t = -10.0, frozen_yaw = nil, errors = 0, off = false, logged = false }
-local function pin_sample(position, rotation)
+local pin = { x = 0.0, y = 0.0, z = 0.0, t = -10.0, cutscene = false, frozen_yaw = nil, ok_t = -10.0, errors = 0, off = false, logged = false }
+-- Game thread (pre engine tick): read the head bone and cache it as plain numbers. The stereo callback
+-- below never touches a UObject: it only does arithmetic on these cached values.
+local function pin_sample()
+    pin.cutscene = gate.view_other
     local pawn = uevr.api:get_local_pawn(0)
-    local loc = nil
-    if pawn ~= nil and UEVR_UObjectHook.exists(pawn) then
-        local mesh = pawn.Mesh
-        if mesh ~= nil and UEVR_UObjectHook.exists(mesh) then
-            loc = mesh:call("GetSocketLocation", "head")
-            if loc ~= nil and loc.x == 0.0 and loc.y == 0.0 and loc.z == 0.0 then loc = nil end
-        end
-    end
-    local now = os.clock()
-    if loc ~= nil then
-        pin.last = { x = loc.x, y = loc.y, z = loc.z }; pin.last_t = now
-    elseif pin.last == nil or (now - pin.last_t) > 2.0 then
-        return false                                   -- nothing good to show: leave the game camera
-    end
+    if pawn == nil or not UEVR_UObjectHook.exists(pawn) then return end
+    local mesh = pawn.Mesh
+    if mesh == nil or not UEVR_UObjectHook.exists(mesh) then return end
+    local loc = mesh:call("GetSocketLocation", "head")
+    if loc == nil then return end
+    local x, y, z = loc.x or loc.X, loc.y or loc.Y, loc.z or loc.Z
+    if type(x) ~= "number" or (x == 0.0 and y == 0.0 and z == 0.0) then return end
+    pin.x, pin.y, pin.z, pin.t = x, y, z, os.clock()     -- otherwise the last good position stays (up to 2 s)
+end
+local function pin_apply(position, rotation)
+    if (os.clock() - pin.t) > 2.0 then return false end   -- no good head position: leave the game camera
     local yaw = rotation.y
-    if gate.view_other then
+    if pin.cutscene then
         pin.frozen_yaw = pin.frozen_yaw or yaw
         yaw = pin.frozen_yaw
     else
         pin.frozen_yaw = nil
     end
     local r = math.rad(yaw)
-    local c, s = math.cos(r), math.sin(r)
-    position.x = pin.last.x + c * config.fp_eye_forward
-    position.y = pin.last.y + s * config.fp_eye_forward
-    position.z = pin.last.z + config.fp_eye_up
+    position.x = pin.x + math.cos(r) * config.fp_eye_forward
+    position.y = pin.y + math.sin(r) * config.fp_eye_forward
+    position.z = pin.z + config.fp_eye_up
     rotation.x, rotation.y, rotation.z = 0.0, yaw, 0.0
     return true
 end
+local function pin_enabled()
+    return config.fp_lock and config.fp_pin and not pin.off and not (breaker.pin_sample and breaker.pin_sample.off)
+end
 _G.SAO_CAM_PIN_FN = function(position, rotation)
-    if pin.off or not config.fp_lock or not config.fp_pin then return end
-    local ok, res = pcall(pin_sample, position, rotation)
+    if not pin_enabled() then return end
+    local ok, res = pcall(pin_apply, position, rotation)     -- pure Lua arithmetic, no engine calls
     if not ok then
         pin.errors = pin.errors + 1
         log_line("[sao_motion] camera pin error " .. pin.errors .. ": " .. tostring(res))
@@ -475,7 +478,7 @@ if rawget(_G, "SAO_CAM_PIN_REGISTERED") ~= true then
     _G.SAO_CAM_PIN_REGISTERED = ok
     log_line("[sao_motion] stereo view hook " .. (ok and "registered" or ("NOT available: " .. tostring(err) .. " - using camera offsets")))
 end
-local function pin_active() return config.fp_pin and not pin.off and (os.clock() - pin.ok_t) < 0.5 end
+local function pin_active() return pin_enabled() and (os.clock() - pin.ok_t) < 0.5 end
 
 local function fp_tick()
     if not config.fp_lock then fp_off(); fp_status = "off"; return end
@@ -548,6 +551,7 @@ local function tick(engine, delta)
         pcall(function() vr.set_mod_value("VR_2DScreenMode", "false") end)   -- never the flat 2D screen
     end
     gate_update(delta)
+    if config.fp_lock and config.fp_pin then guarded("pin_sample", pin_sample) end
     if breaker.fp_tick and breaker.fp_tick.off then fp_off() else guarded("fp_tick", fp_tick) end
     guarded("gestures", tick_inner, delta)
 end
@@ -797,6 +801,7 @@ local function draw_ui()
     toggle("Haptics", "haptics")
     toggle("Log gestures", "debug_log")
     slider("Swing speed needed (m/s)", "swing_speed", 0.8, 9.0)
+    slider("Strong attack: grip + swing at least this fast (m/s)", "strong_speed", 2.0, 14.0)
     slider("Skill swing speed needed (m/s)", "skill_speed", 0.8, 9.0)
     slider("Swing cooldown (s)", "swing_cooldown", 0.1, 1.0)
     slider("Consumables: hand movement to pick (m)", "consume_move", 0.03, 0.20)

@@ -18,7 +18,8 @@
 
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local SCAN_INTERVAL = 1.0 -- full UserWidget scan at most once per second
+local SCAN_INTERVAL = 1.0      -- full UserWidget scan while the cockpit is not found yet
+local SCAN_INTERVAL_FOUND = 5.0 -- once the cockpit guides are cached (rescans at once on level change / lost refs)
 local CONFIG_VERSION = 23
 
 local defaults = {
@@ -750,11 +751,14 @@ end
 
 local last = { skill = nil, consume = nil, csel = -1, cass = false }
 local prompt_check = 0.0
+local rescan_now = false
+local last_pawn = nil
+local pawn_check = 0.0
 local function guides_tick(delta)
     if guide_err.off then return end
     -- drop references to widgets that no longer exist (level change / cockpit rebuilt) until the next scan
-    if W.fguide and not valid(W.fguide) then W.fguide = nil; log_line("[sao_hud] skills guide gone (level change?) - waiting for the next scan") end
-    if W.dguide and not valid(W.dguide) then W.dguide = nil; log_line("[sao_hud] consumables guide gone (level change?) - waiting for the next scan") end
+    if W.fguide and not valid(W.fguide) then W.fguide = nil; rescan_now = true; log_line("[sao_hud] skills guide gone (level change?) - rescanning") end
+    if W.dguide and not valid(W.dguide) then W.dguide = nil; rescan_now = true; log_line("[sao_hud] consumables guide gone (level change?) - rescanning") end
     local w, h = ui_size()
     local sk = fresh("SAO_SKILL")
     local cs = fresh("SAO_CONSUME")
@@ -765,7 +769,15 @@ local function guides_tick(delta)
     local fb = guide_base.skills
     force_shown("skills", W.fguide, sk_on and fb ~= nil)
     if W.fguide and fb then
-        guide_call(W.fguide, "SetRenderOpacity", sk_on and 1.0 or 0.0)
+        -- the guide itself stays drawn (it also holds the interact / jump / dodge action icons and the partner
+        -- gauges): only the six skill circles are hidden while the right trigger is not held
+        guide_call(W.fguide, "SetRenderOpacity", 1.0)
+        if not sk_on then
+            for _, nm in ipairs(SLOT_ORDER) do
+                guide_call(W.sk[nm], "SetRenderOpacity", 0.0)
+                guide_call(W.key[nm], "SetRenderOpacity", 0.0)
+            end
+        end
         if fb.dirty or sk_on ~= last.skill then
             fb.dirty = false
             apply_scale(W.fguide, fb.rule, "skills")
@@ -859,8 +871,20 @@ local function tick(engine, delta)
     local okw, errw = pcall(weapon_tick, delta)
     if not okw then log_error("weapon_tick", errw) end
     elapsed = elapsed + delta
-    if elapsed < SCAN_INTERVAL then return end
+    local interval = (W.fguide and W.dguide) and SCAN_INTERVAL_FOUND or SCAN_INTERVAL
+    pawn_check = pawn_check + delta
+    if pawn_check >= 1.0 and not rescan_now then
+        pawn_check = 0.0
+        -- level change / respawn: a different hero pawn means a rescan now (cheap check, once per second)
+        local okp, addr = pcall(function() local p = uevr.api:get_local_pawn(0); return p and p:get_address() or 0 end)
+        if okp and addr ~= last_pawn then
+            if last_pawn ~= nil then rescan_now = true end
+            last_pawn = addr
+        end
+    end
+    if elapsed < interval and not rescan_now then return end
     elapsed = 0.0
+    rescan_now = false
     local ok_cfg, err_cfg = pcall(reload_config_if_changed)
     if not ok_cfg then log_error("reload_config", err_cfg) end
     local ok, err = pcall(scan)
