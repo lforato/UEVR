@@ -1,4 +1,4 @@
-﻿-- SAO: Echoes of Aincrad - VR motion controls + first person camera (hot-reloaded by the loader)
+-- SAO: Echoes of Aincrad - VR motion controls + first person camera (hot-reloaded by the loader)
 --
 -- The module registers no callbacks itself; the loader calls tick, xinput and draw_ui.
 --
@@ -75,6 +75,18 @@ end
 
 local function debug_log(text)
     if config.debug_log then log_line("[sao_motion] " .. text) end
+end
+
+-- Camera diagnostics: always written, rate limited per key (interval in s); suppressed lines are counted
+local cam_log_state = {}
+local function cam_log(key, interval, text)
+    local now = os.clock()
+    local s = cam_log_state[key]
+    if s == nil then s = { t = -1000.0, skipped = 0 }; cam_log_state[key] = s end
+    if (now - s.t) < interval then s.skipped = s.skipped + 1; return end
+    local extra = s.skipped > 0 and string.format(" (+%d similar)", s.skipped) or ""
+    s.t, s.skipped = now, 0
+    log_line("[sao_motion] cam: " .. text .. extra)
 end
 
 -- Per-feature circuit breaker: 5 errors -> that feature is switched off (logged once with the reason)
@@ -184,7 +196,8 @@ end
 --          while movement is blocked = a real cutscene / event). Entering and leaving are debounced (0.3 s).
 --   view = the game looks through a camera that is not the hero's (cutscene / talk camera)
 -- ---------------------------------------------------------------------------
-local gate = { raw = false, view_other = false, why = "", check_in = 0.0, raw_cand = false, cand_since = 0.0 }
+local gate = { raw = false, view_other = false, why = "", check_in = 0.0, raw_cand = false, cand_since = 0.0,
+               vt_addr = nil, vt_name = "?" }
 local function gate_check()
     local why = nil
     local view_other = false
@@ -196,7 +209,15 @@ local function gate_check()
         local cam = pc.PlayerCameraManager
         pcall(function()
             local vt = cam.ViewTarget.Target
-            if vt ~= nil and vt:get_address() ~= pawn:get_address() then view_other = true end
+            if vt ~= nil and vt:get_address() ~= pawn:get_address() then
+                view_other = true
+                local a = vt:get_address()
+                if a ~= gate.vt_addr then        -- name only when the view target changes (no string work per check)
+                    gate.vt_addr = a
+                    local ok, n = pcall(function() return vt:get_full_name() end)
+                    gate.vt_name = ok and tostring(n) or "?"
+                end
+            end
         end)
         local paused = nil
         pcall(function() paused = pc:IsPaused() end)
@@ -222,7 +243,16 @@ local function gate_update(dt)
     gate.check_in = 0.1
     local ok, why, view_other = pcall(gate_check)
     if not ok then why, view_other = nil, false end
-    gate.view_other = view_other == true
+    view_other = view_other == true
+    if view_other ~= gate.view_other then
+        if view_other then
+            cam_log("cut_on", 0.5, "cutscene START (signal: view target is not the hero -> " .. tostring(gate.vt_name) .. ")")
+        else
+            cam_log("cut_off", 0.5, "cutscene END (signal: view target is the hero again)")
+            gate.vt_addr = nil
+        end
+    end
+    gate.view_other = view_other
     local cand = why ~= nil
     local now = os.clock()
     if cand ~= gate.raw_cand then gate.raw_cand = cand; gate.cand_since = now end
@@ -230,6 +260,7 @@ local function gate_update(dt)
         gate.raw = cand
         gate.why = why or ""
         debug_log(cand and ("normal controller input (" .. tostring(why) .. ")") or "gameplay input again")
+        cam_log("raw", 0.5, cand and ("menu/cinematic state START (signal: " .. tostring(why) .. ")") or "menu/cinematic state END")
         if cand then
             holds = {}
             con_active, con_sel, lt_prev = false, nil, false
@@ -417,24 +448,146 @@ end
 -- gameplay yaw while another camera is in use. Pitch / roll 0 (HMD only; VR_DecoupledPitch stays true).
 -- UEVR callbacks cannot be removed, so the callback is registered ONCE per game session (guarded by a
 -- global) and only calls _G.SAO_CAM_PIN_FN, which each (re)loaded version of this module replaces.
-local pin = { x = 0.0, y = 0.0, z = 0.0, t = -10.0, cutscene = false, frozen_yaw = nil, ok_t = -10.0, errors = 0, off = false, logged = false }
--- Game thread (pre engine tick): read the head bone and cache it as plain numbers. The stereo callback
--- below never touches a UObject: it only does arithmetic on these cached values.
+-- ---- head position (shared by the pin and the offset fallback) ----
+-- UEVR returns FVector as a Vector3d binding (x/y/z and X/Y/Z both work). GetSocketLocation with an
+-- unknown name silently returns the mesh ORIGIN (the feet), so the name is probed once per mesh with
+-- DoesSocketExist / GetBoneIndex and the result is logged.
+local HEAD_NAMES = { "head", "Head", "HEAD", "bip001 Head", "Bip001 Head", "Bip001-Head", "Bip001_Head",
+                     "head_01", "Head_M", "neck_01", "Neck", "spine_05", "spine_03" }
+local head_probe = { mesh_addr = nil, name = nil, retry_t = -100.0 }
+local function finite(v) return type(v) == "number" and v == v and v > -1e7 and v < 1e7 end
+local function vec3(v)
+    if v == nil then return nil end
+    local x, y, z = v.x, v.y, v.z
+    if x == nil then x, y, z = v.X, v.Y, v.Z end
+    if finite(x) and finite(y) and finite(z) then return x, y, z end
+    return nil
+end
+local function rot_yaw(v)              -- FRotator binding: Yaw (alias of y)
+    if v == nil then return nil end
+    local y = v.Yaw
+    if y == nil then y = v.y end
+    if finite(y) then return y end
+    return nil
+end
+local function head_name(mesh)
+    local addr = mesh:get_address()
+    if head_probe.mesh_addr == addr and (head_probe.name ~= nil or (os.clock() - head_probe.retry_t) < 5.0) then
+        return head_probe.name
+    end
+    head_probe.mesh_addr, head_probe.retry_t, head_probe.name = addr, os.clock(), nil
+    local found, report = nil, {}
+    for _, n in ipairs(HEAD_NAMES) do
+        local okS, sock = pcall(function() return mesh:call("DoesSocketExist", n) end)
+        local okB, bone = pcall(function() return mesh:call("GetBoneIndex", n) end)
+        local has = (okS and sock == true) or (okB and type(bone) == "number" and bone >= 0)
+        if has then
+            report[#report + 1] = string.format("%s(socket=%s bone=%s)", n, tostring(okS and sock), tostring(okB and bone))
+            if found == nil then found = n end
+        end
+    end
+    local asset = "?"
+    pcall(function()
+        local m = mesh.SkeletalMeshAsset or mesh.SkeletalMesh
+        if m ~= nil then asset = m:get_full_name() end
+    end)
+    head_probe.name = found
+    cam_log("probe", 2.0, string.format("head probe on %s: existing [%s] -> using %s", asset,
+        #report > 0 and table.concat(report, ", ") or "none of " .. #HEAD_NAMES .. " names",
+        found or "actor location + 70 cm"))
+    return found
+end
+-- returns x, y, z (cm, world), source text; nil when nothing could be read
+local function read_head(pawn)
+    local mesh = nil
+    pcall(function() mesh = pawn.Mesh end)
+    if mesh ~= nil and UEVR_UObjectHook.exists(mesh) then
+        local ok, x, y, z, name = pcall(function()
+            local n = head_name(mesh)
+            if n == nil then return nil end
+            local a, b, c = vec3(mesh:call("GetSocketLocation", n))
+            return a, b, c, n
+        end)
+        if not ok then cam_log("head_err", 5.0, "head socket read failed: " .. tostring(x) .. " (using the actor location)")
+        elseif x ~= nil and not (x == 0.0 and y == 0.0 and z == 0.0) then return x, y, z, name end
+    end
+    local x, y, z = vec3(pawn:call("K2_GetActorLocation"))
+    if x ~= nil and not (x == 0.0 and y == 0.0 and z == 0.0) then return x, y, z + 70.0, "actor + 70 cm" end
+    return nil
+end
+
+local pin = { x = 0.0, y = 0.0, z = 0.0, t = -10.0, cutscene = false, frozen_yaw = nil, ok_t = -10.0, errors = 0, off = false,
+              logged = false, src = "?", have = false, cand = nil, trace = 0, was_cut = false, yaw_logged = nil,
+              out_x = 0.0, out_y = 0.0, out_z = 0.0, out_yaw = 0.0, in_yaw = 0.0 }
+local PIN_JUMP = 300.0       -- cm in one tick: more than that is treated as a bad read (held) ...
+local PIN_SETTLE = 0.5       -- ... unless the new place stays put this long (a real teleport / level change)
+-- Game thread (pre engine tick): read the head and cache it as plain numbers. The stereo callback below
+-- never touches a UObject: it only does arithmetic on these cached, already validated values.
 local function pin_sample()
+    local now = os.clock()
     pin.cutscene = gate.view_other
+    if pin.cutscene and not pin.was_cut then pin.trace = 20 end    -- log the first 20 samples of a cutscene
+    pin.was_cut = pin.cutscene
+    -- yaw frozen / released (set by the callback, logged here: no file IO on the render thread)
+    local frozen = pin.frozen_yaw ~= nil
+    if frozen ~= (pin.yaw_logged == true) then
+        pin.yaw_logged = frozen
+        cam_log(frozen and "yaw_f" or "yaw_r", 0.5, frozen and string.format("yaw FROZEN at %.1f deg", pin.frozen_yaw)
+            or "yaw RELEASED (follows the game camera / right stick again)")
+    end
+
+    local x, y, z, src = nil, nil, nil, nil
     local pawn = uevr.api:get_local_pawn(0)
-    if pawn == nil or not UEVR_UObjectHook.exists(pawn) then return end
-    local mesh = pawn.Mesh
-    if mesh == nil or not UEVR_UObjectHook.exists(mesh) then return end
-    local loc = mesh:call("GetSocketLocation", "head")
-    if loc == nil then return end
-    local x, y, z = loc.x or loc.X, loc.y or loc.Y, loc.z or loc.Z
-    if type(x) ~= "number" or (x == 0.0 and y == 0.0 and z == 0.0) then return end
-    pin.x, pin.y, pin.z, pin.t = x, y, z, os.clock()     -- otherwise the last good position stays (up to 2 s)
+    if pawn ~= nil and UEVR_UObjectHook.exists(pawn) then x, y, z, src = read_head(pawn) end
+    local status
+    if x == nil then
+        status = "unreadable, holding last good"
+    elseif not pin.have then
+        pin.x, pin.y, pin.z, pin.src, pin.have, pin.cand = x, y, z, src, true, nil
+        status = "first"
+        cam_log("pin_first", 5.0, string.format("pin head at %.0f %.0f %.0f cm (source %s)", x, y, z, src))
+    else
+        local dx, dy, dz = x - pin.x, y - pin.y, z - pin.z
+        local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d <= PIN_JUMP then
+            pin.x, pin.y, pin.z, pin.cand = x, y, z, nil
+            if src ~= pin.src then cam_log("pin_src", 1.0, "pin head source " .. tostring(pin.src) .. " -> " .. tostring(src)); pin.src = src end
+            status = "ok"
+        else
+            local c = pin.cand
+            if c ~= nil and math.abs(x - c.x) + math.abs(y - c.y) + math.abs(z - c.z) < 60.0 then
+                if now - c.t >= PIN_SETTLE then
+                    cam_log("pin_tp", 1.0, string.format("pin head moved %.0f m and stayed there: accepted (%.0f %.0f %.0f, %s)", d / 100.0, x, y, z, src))
+                    pin.x, pin.y, pin.z, pin.src, pin.cand = x, y, z, src, nil
+                    status = "teleport accepted"
+                else
+                    status = string.format("jump %.1f m, holding", d / 100.0)
+                end
+            else
+                pin.cand = { x = x, y = y, z = z, t = now }
+                status = string.format("jump %.1f m, holding", d / 100.0)
+                cam_log("pin_jump", 1.0, string.format("pin head jumped %.1f m in one tick (to %.0f %.0f %.0f, %s): holding %.0f %.0f %.0f",
+                    d / 100.0, x, y, z, src, pin.x, pin.y, pin.z))
+            end
+        end
+    end
+    -- the held value stays usable: always during a cutscene, otherwise up to 2 s (then the game camera)
+    if pin.have and (x ~= nil or pin.cutscene) then pin.t = now end
+    if x == nil then cam_log("pin_unread", 2.0, "pin head unreadable (" .. (pawn == nil and "no pawn" or "no mesh/actor location") .. "), holding last good") end
+    if pin.trace > 0 then
+        pin.trace = pin.trace - 1
+        log_line(string.format("[sao_motion] cam: cutscene pin sample %d: head %s %s | held %.0f %.0f %.0f | camera out %.0f %.0f %.0f yaw %.1f (game yaw %.1f) | %s",
+            20 - pin.trace, x and string.format("%.0f %.0f %.0f", x, y, z) or "-", tostring(src), pin.x, pin.y, pin.z,
+            pin.out_x, pin.out_y, pin.out_z, pin.out_yaw, pin.in_yaw, status))
+    end
 end
 local function pin_apply(position, rotation)
-    if (os.clock() - pin.t) > 2.0 then return false end   -- no good head position: leave the game camera
+    if not pin.have or (os.clock() - pin.t) > 2.0 then return false end   -- no good head position: leave the game camera
+    local px, py, pz = pin.x, pin.y, pin.z
+    if not (finite(px) and finite(py) and finite(pz)) then return false end
     local yaw = rotation.y
+    if not finite(yaw) then return false end
+    pin.in_yaw = yaw
     if pin.cutscene then
         pin.frozen_yaw = pin.frozen_yaw or yaw
         yaw = pin.frozen_yaw
@@ -442,10 +595,12 @@ local function pin_apply(position, rotation)
         pin.frozen_yaw = nil
     end
     local r = math.rad(yaw)
-    position.x = pin.x + math.cos(r) * config.fp_eye_forward
-    position.y = pin.y + math.sin(r) * config.fp_eye_forward
-    position.z = pin.z + config.fp_eye_up
+    local ox = px + math.cos(r) * config.fp_eye_forward
+    local oy = py + math.sin(r) * config.fp_eye_forward
+    local oz = pz + config.fp_eye_up
+    position.x, position.y, position.z = ox, oy, oz
     rotation.x, rotation.y, rotation.z = 0.0, yaw, 0.0
+    pin.out_x, pin.out_y, pin.out_z, pin.out_yaw = ox, oy, oz, yaw
     return true
 end
 local function pin_enabled()
@@ -484,42 +639,55 @@ local function fp_tick()
     if not config.fp_lock then fp_off(); fp_status = "off"; return end
     if pin_active() then
         fp_off()                                       -- offsets / rotation offset stay neutral while the pin works
-        fp_status = gate.view_other and "pinned to the head, cutscene camera ignored" or "pinned to the hero's head"
+        fp_status = (gate.view_other and "pinned to the head, cutscene camera ignored" or "pinned to the hero's head")
+            .. " (" .. tostring(pin.src) .. ")"
         return
     end
     local pc = uevr.api:get_player_controller(0)
     local pawn = pc and pc:K2_GetPawn() or nil
     local cam = pc and pc.PlayerCameraManager or nil
     if pawn == nil or cam == nil then fp_status = "waiting for the hero"; return end
-    local cl, cr = cam:GetCameraLocation(), cam:GetCameraRotation()
-    if cl == nil or cr == nil then fp_status = "waiting for the camera"; return end
-    local hl = nil
-    pcall(function() hl = pawn.Mesh:GetSocketLocation("head") end)
-    local from_socket = hl ~= nil and (hl.X ~= 0.0 or hl.Y ~= 0.0 or hl.Z ~= 0.0)
-    if not from_socket then
-        local a = pawn:K2_GetActorLocation()
-        hl = { X = a.X, Y = a.Y, Z = a.Z + 70.0 }
+    local clx, cly, clz = vec3(cam:GetCameraLocation())
+    local cyaw = rot_yaw(cam:GetCameraRotation())
+    if clx == nil or cyaw == nil then
+        cam_log("fp_nocam", 5.0, "offset path: camera location/rotation unreadable")
+        fp_status = "waiting for the camera"; return
     end
-    local pyaw = cr.Yaw
-    pcall(function() pyaw = pawn:K2_GetActorRotation().Yaw end)
+    local cr = { Yaw = cyaw }
+    local ax, ay, az = vec3(pawn:call("K2_GetActorLocation"))
+    local hx, hy, hz, src = read_head(pawn)
+    -- the 3900 cm clamps seen live came from the very first frame: the camera manager still reports the
+    -- world origin while the level loads (and the head socket name was never checked). Wait instead.
+    if hx == nil or ax == nil or (math.abs(clx) + math.abs(cly) + math.abs(clz)) < 1.0 then
+        cam_log("fp_wait", 5.0, string.format("offset path waiting: camera %s, actor %s, head %s",
+            string.format("%.0f %.0f %.0f", clx, cly, clz), ax and string.format("%.0f %.0f %.0f", ax, ay, az) or "-",
+            hx and string.format("%.0f %.0f %.0f", hx, hy, hz) or "-"))
+        fp_off(); fp_status = "waiting for the camera"; return
+    end
+    local pyaw = cyaw
+    pcall(function() local y = rot_yaw(pawn:call("K2_GetActorRotation")); if y then pyaw = y end end)
     local pr = math.rad(pyaw)
-    local ex = hl.X + math.cos(pr) * config.fp_eye_forward
-    local ey = hl.Y + math.sin(pr) * config.fp_eye_forward
-    local ez = hl.Z + config.fp_eye_up
-    local dx, dy, dz = ex - cl.X, ey - cl.Y, ez - cl.Z
-    local yaw = math.rad(cr.Yaw)
+    local ex = hx + math.cos(pr) * config.fp_eye_forward
+    local ey = hy + math.sin(pr) * config.fp_eye_forward
+    local ez = hz + config.fp_eye_up
+    local dx, dy, dz = ex - clx, ey - cly, ez - clz
+    local yaw = math.rad(cyaw)
     local c, s = math.cos(yaw), math.sin(yaw)
     local f, r, u = dx * c + dy * s, -dx * s + dy * c, dz
-    local function clamp(v) return math.max(-3900.0, math.min(3900.0, v)) end
-    f, r, u = clamp(f), clamp(r), clamp(u)
+    local diag = string.format("camera %.0f %.0f %.0f yaw %.0f | actor %.0f %.0f %.0f | head %.0f %.0f %.0f (%s) -> offsets %.0f / %.0f / %.0f cm",
+        clx, cly, clz, cyaw, ax, ay, az, hx, hy, hz, src, f, r, u)
+    if math.abs(f) > 3000.0 or math.abs(r) > 3000.0 or math.abs(u) > 3000.0 then
+        cam_log("fp_bad", 5.0, "offset path REJECTED (more than 30 m): " .. diag)   -- never write garbage offsets
+        fp_status = "camera far from the hero, waiting"; return
+    end
+    cam_log("fp_diag", 10.0, "offset path: " .. diag)
     if fp_last == nil or math.abs(f - fp_last.f) > 0.05 or math.abs(r - fp_last.r) > 0.05 or math.abs(u - fp_last.u) > 0.05 then
         set_offsets(f, r, u)
         fp_last = { f = f, r = r, u = u }
     end
     if not fp_first_logged then
         fp_first_logged = true
-        debug_log(string.format("first person: camera moved to the hero's eyes (%.0f / %.0f / %.0f cm, %s)", f, r, u,
-            from_socket and "head bone" or "no head bone: actor + 70 cm"))
+        debug_log(string.format("first person: camera moved to the hero's eyes (%.0f / %.0f / %.0f cm, %s)", f, r, u, tostring(src)))
     end
 
     -- keep the view direction steady while another camera is used (cutscenes / talk)
