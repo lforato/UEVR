@@ -374,8 +374,50 @@ local function scan()
     end
 end
 
+-- One-off research logging for the weapon-in-hand work: which objects are the player, the weapon,
+-- the shield. Runs a few times after the game starts; read the "[sao_discover]" lines in the log.
+local discover_runs, discover_timer = 0, 0.0
+local DISCOVER_WORDS = { "weapon", "sword", "shield", "blade", "rapier", "mace", "dagger", "sheath", "scabbard", "equip" }
+local function discover_player(delta)
+    if discover_runs >= 3 then return end
+    discover_timer = discover_timer + delta
+    if discover_timer < (discover_runs == 0 and 25.0 or 90.0) then return end
+    discover_timer = 0.0
+    discover_runs = discover_runs + 1
+    log_line("[sao_discover] run " .. discover_runs)
+
+    local pc = uevr.api:get_player_controller(0)
+    log_line("[sao_discover] controller: " .. tostring(pc and pc:get_full_name()))
+    local okp, pawn = pcall(function() return pc:K2_GetPawn() end)
+    log_line("[sao_discover] pawn: " .. tostring(okp and pawn and pawn:get_full_name()))
+    local pawn_name = okp and pawn and pawn:get_full_name() or nil
+
+    for _, classname in ipairs({ "Class /Script/Engine.SkeletalMeshComponent", "Class /Script/Engine.StaticMeshComponent" }) do
+        local cls = uevr.api:find_uobject(classname)
+        local objs = cls and cls:get_objects_matching(false) or {}
+        local logged = 0
+        for _, obj in ipairs(objs) do
+            local full = obj:get_full_name()
+            if string.find(full, "/Engine/Transient", 1, true) then
+                local lower = string.lower(full)
+                local hit = false
+                for _, word in ipairs(DISCOVER_WORDS) do
+                    if string.find(lower, word, 1, true) then hit = true break end
+                end
+                local pawn_owned = pawn_name ~= nil and string.find(full, (pawn_name:match("[%w_]+$") or "?"), 1, true)
+                if (hit or pawn_owned) and logged < 60 then
+                    logged = logged + 1
+                    log_line("[sao_discover] " .. classname:match("%.(%w+)$") .. " " .. full)
+                end
+            end
+        end
+    end
+end
+
 local elapsed = 0.0
 local function tick(engine, delta)
+    local okd, errd = pcall(discover_player, delta)
+    if not okd then log_error("discover_player", errd) end
     elapsed = elapsed + delta
     if elapsed < SCAN_INTERVAL then return end
     elapsed = 0.0
