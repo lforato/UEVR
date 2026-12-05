@@ -34,7 +34,10 @@ local defaults = {
     skill_sector = 50,           -- degrees either side of straight down (skill 1) / straight up (skill 2); the rest = skill 3
     swing_speed = 4.5,           -- m/s needed for an attack swing
     strong_speed = 4.5,          -- UNUSED (kept for old configs): every attack uses swing_speed
-    swing_cooldown = 0.5,
+    swing_cooldown = 0.5,        -- UNUSED (kept for old configs): swings re-arm by speed (rearm_ratio) + rearm_gap
+    rearm_ratio = 0.6,           -- a new attack is armed once the hand slows below this part of swing_speed (or reverses)
+    rearm_gap = 0.1,             -- ... and at least this many seconds after the last attack
+    attack_press = 0.15,         -- seconds an attack button stays down (longer automatically when the game runs slow)
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
     direction_amount = 0.7,
@@ -207,6 +210,124 @@ local function classify_swing(vx, vy, vz, hmd_rot)
 end
 
 -- ---------------------------------------------------------------------------
+-- Attacks: the swing engine. Sampled in the engine tick AND in every controller poll (more samples, and a
+-- swing seen in a poll is injected in that same poll). Fires on the FIRST sample over swing_speed (rising
+-- edge), re-arms when the hand slows down / reverses (combos back and forth), buffers one swing that comes
+-- while the previous attack is still being pressed. The modifiers alone decide the attack type.
+-- ---------------------------------------------------------------------------
+local swing = { samples = {}, armed = true, fire_t = -10.0, dvx = 0.0, dvy = 0.0, dvz = 0.0, buffered = nil, frame_dt = 1 / 60, count = 0 }
+local atk_dbg = { decision = "-", speed = 0.0, grip = false, trig = false, angle = nil, t_cross = nil, inj = nil, btn = nil }
+local function attack_press_time()
+    return math.max(config.attack_press or 0.15, 4.0 * swing.frame_dt)   -- at least ~4 game frames
+end
+local function attack_busy(now)
+    if seq_running(now) then return true end
+    local h1, h2 = holds[config.buttons.light], holds[config.buttons.heavy]
+    return (h1 ~= nil and now < h1) or (h2 ~= nil and now < h2)
+end
+local HAPTIC = { light = { 0.04, 0.45 }, strong = { 0.10, 0.9 }, break_ = { 0.22, 0.7 }, skill = { 0.14, 1.0 } }
+local function fire_attack(a, now)
+    -- a = { vx, vy, vz, hmd_r, speed, grip, trig, t_cross }
+    local kind = classify_swing(a.vx, a.vy, a.vz, a.hmd_r)
+    counters.swing = (counters.swing or 0) + 1
+    face_frames = 20
+    dir_frames = config.press_frames + 2
+    dir_x = (kind == "slash_left") and -1 or (kind == "slash_right") and 1 or 0
+    dir_y = (kind == "thrust") and 1 or 0
+    if dir_x == 0 and dir_y == 0 then dir_frames = 0 end
+    local dur = attack_press_time()
+    local dec, btn, ang, hp
+    if a.grip and a.trig then
+        -- Sword Skill: ALWAYS one of the three, chosen by direction in the (sideways, vertical) plane of the
+        -- head (forward part ignored): -90 = straight down, +90 = up; three sectors cover the whole circle
+        local fx, _, fz = rotate(a.hmd_r, 0, 0, -1)
+        local yaw = math.atan(fx, -fz)
+        local lat = a.vx * math.cos(-yaw) + a.vz * math.sin(-yaw)
+        local half = math.max(5.0, math.min(85.0, config.skill_sector or 50))
+        ang = 0.0
+        if math.abs(lat) + math.abs(a.vy) > 0.3 then ang = math.deg(math.atan(a.vy, math.abs(lat))) end
+        local n
+        if ang <= -90.0 + half then n = 1 elseif ang >= 90.0 - half then n = 2 else n = 3 end
+        debug_log(string.format("skill direction: %.0f deg (sideways %.1f, vertical %.1f m/s, sector +-%.0f) -> skill %d", ang, lat, a.vy, half, n))
+        dir_frames, face_frames = 0, 0
+        skill_sel, skill_sel_until = n, now + 0.7
+        local sm = rawget(_G, "SAO_SKILLMAP")
+        btn = (type(sm) == "table" and sm[n]) or config.skill_buttons[n]
+        dec, hp = "skill " .. n, HAPTIC.skill
+        if config.inject_input and btn then
+            skill_tries = skill_tries + 1
+            skill_seq = { t0 = now, n = n, btn = btn, kind = kind, id = skill_tries }
+            holds = {}                             -- nothing else pending may mix into the combo
+            local slots = rawget(_G, "SAO_SKILLSLOTS")
+            log_line(string.format("[sao_motion] skill try #%d: skill %d (%s swing %.1f m/s, %.0f deg, slot %s) -> LT alone %.2f s, LT+%s %.2f s, LT alone %.2f s",
+                skill_tries, n, kind, a.speed, ang, type(slots) == "table" and tostring(slots[n]) or "?", config.skill_pre, tostring(btn),
+                config.skill_hold, config.skill_post))
+            _G.SAO_SKILL_TRY = { id = skill_tries, n = n, btn = btn, t = now }   -- the HUD logs the game's reaction
+        end
+        event("skill", tostring(n) .. " (" .. kind .. ") -> shift + " .. tostring(btn))
+    elseif a.grip then
+        btn, dec, hp = config.buttons.heavy, "strong", HAPTIC.strong        -- grip + swing = ALWAYS strong
+        if config.inject_input then holds[btn] = now + dur end
+        event("heavy", string.format("grip + swing %.1f m/s", a.speed))
+    elseif a.trig then
+        btn, dec, hp = config.buttons.heavy, "break", HAPTIC.break_         -- trigger + swing = ALWAYS posture break
+        if config.inject_input then holds[btn] = now + math.max(config.crush_charge, dur) end
+        event("crush", string.format("trigger + swing %.1f m/s: heavy held %.2f s", a.speed, config.crush_charge))
+    else
+        btn, dec, hp = config.buttons.light, "normal", HAPTIC.light
+        if config.inject_input then holds[btn] = now + dur end
+        event("swing", string.format("%s %.1f m/s", kind, a.speed))
+    end
+    haptic("right", hp[1], hp[2])
+    atk_dbg = { decision = dec .. " (" .. kind .. ")", speed = a.speed, grip = a.grip, trig = a.trig, angle = ang,
+                t_cross = a.t_cross, inj = nil, btn = btn }
+end
+-- one pose sample of the right hand; returns true when an attack was fired or buffered
+local function swing_step(now, rp, hmd_r)
+    local S = swing.samples
+    local last = S[#S]
+    if last ~= nil and (now - last.t) < 0.002 then return false end          -- same instant (tick + poll)
+    S[#S + 1] = { t = now, x = rp.x, y = rp.y, z = rp.z }
+    while #S > 4 do table.remove(S, 1) end
+    if #S < 2 then return false end
+    -- speed: the faster of (last step) and (window of up to 3 steps / 60 ms): favour firing
+    local cur = S[#S]
+    local best, bvx, bvy, bvz = 0.0, 0.0, 0.0, 0.0
+    for i = #S - 1, 1, -1 do
+        local p = S[i]
+        local dt = cur.t - p.t
+        if dt > 0.06 and i < #S - 1 then break end
+        if dt >= 0.004 then
+            local vx, vy, vz = (cur.x - p.x) / dt, (cur.y - p.y) / dt, (cur.z - p.z) / dt
+            local sp = math.sqrt(vx * vx + vy * vy + vz * vz)
+            if sp > best then best, bvx, bvy, bvz = sp, vx, vy, vz end
+        end
+    end
+    last_speed = best
+    local thr = config.swing_speed
+    if not swing.armed and (now - swing.fire_t) >= (config.rearm_gap or 0.1) then
+        local reversed = (bvx * swing.dvx + bvy * swing.dvy + bvz * swing.dvz) < 0.0
+        if best < thr * (config.rearm_ratio or 0.6) or reversed then swing.armed = true end
+    end
+    if not (swing.armed and best > thr) then return false end
+    swing.armed, swing.fire_t = false, now
+    swing.dvx, swing.dvy, swing.dvz = bvx, bvy, bvz
+    local a = { vx = bvx, vy = bvy, vz = bvz, hmd_r = hmd_r, speed = best, grip = grip_held, trig = shift_on, t_cross = now }
+    if attack_busy(now) then
+        swing.buffered = a                     -- fires as soon as the previous attack input is released
+        debug_log(string.format("attack buffered (%.1f m/s): previous input still held", best))
+    else
+        fire_attack(a, now)
+    end
+    return true
+end
+local function swing_sample(now)
+    local rp = read_pose(vr.get_right_controller_index())
+    local _, hmd_r = read_pose(vr.get_hmd_index())
+    return swing_step(now, rp, hmd_r)
+end
+
+-- ---------------------------------------------------------------------------
 -- Game state: is normal gameplay input wanted? (cheap: controller / pawn / camera manager only, 10x per second)
 --   raw  = pass the controller to the game untouched (pause menu, cinematic mode, no hero, or another camera
 --          while movement is blocked = a real cutscene / event). Entering and leaving are debounced (0.3 s).
@@ -319,7 +440,7 @@ local function tick_inner(delta)
         local ok, err = pcall(function() vr.set_mod_value("VR_AimMethod", "1") end)
         debug_log("aim method -> head " .. (ok and "ok" or tostring(err)))
     end
-    if gate.raw then prev_right, hmd_prev = nil, nil; return end   -- cutscene / menu: no gestures at all
+    if gate.raw then prev_right, hmd_prev = nil, nil; swing.samples = {}; swing.buffered = nil; return end   -- cutscene / menu: no gestures at all
 
     if config.inject_input and config.face_view and face_frames > 0 then
         face_frames = face_frames - 1
@@ -329,6 +450,10 @@ local function tick_inner(delta)
     swing_cooldown = math.max(0.0, swing_cooldown - delta)
     dodge_cd = math.max(0.0, dodge_cd - delta)
 
+    -- the swing first: a head movement that comes with a swing is never a dodge
+    swing.frame_dt = swing.frame_dt * 0.9 + math.min(delta, 0.2) * 0.1
+    swing_step(os.clock(), rp, hmd_r)
+
     -- Dodge: quick sideways / backward head movement (lean or step)
     if hmd_prev ~= nil then
         local hvx, hvz = (hmd_p.x - hmd_prev.x) / delta, (hmd_p.z - hmd_prev.z) / delta
@@ -336,7 +461,8 @@ local function tick_inner(delta)
         local forward = hvx * fx0 + hvz * fz0
         local hspeed = math.sqrt(hvx * hvx + hvz * hvz)
         if hspeed > config.dodge_speed and forward < hspeed * 0.5 and dodge_cd <= 0.0 and not con_active
-                and not skill_mode and not seq_running(os.clock()) then
+                and not skill_mode and not seq_running(os.clock())
+                and last_speed < config.swing_speed * 0.5 and (os.clock() - swing.fire_t) > 0.35 then   -- swinging: never a dodge
             dodge_cd = config.dodge_cooldown
             event("dodge", string.format("%.1f m/s", hspeed))
             haptic("left", 0.1, 0.5)
@@ -346,67 +472,6 @@ local function tick_inner(delta)
     end
     hmd_prev = { x = hmd_p.x, z = hmd_p.z }
 
-    -- Swing
-    if prev_right ~= nil then
-        local vx, vy, vz = (rp.x - prev_right.x) / delta, (rp.y - prev_right.y) / delta, (rp.z - prev_right.z) / delta
-        last_speed = math.sqrt(vx * vx + vy * vy + vz * vz)
-        local busy = seq_running(os.clock())
-        if not busy and last_speed > config.swing_speed and swing_cooldown <= 0.0 then   -- ONE threshold for every attack
-            local kind = classify_swing(vx, vy, vz, hmd_r)
-            swing_cooldown = config.swing_cooldown
-            event("swing", string.format("%s %.1f m/s", kind, last_speed))
-            haptic("right", 0.08, 0.6)
-            face_frames = 20
-            dir_frames = config.press_frames + 2
-            dir_x = (kind == "slash_left") and -1 or (kind == "slash_right") and 1 or 0
-            dir_y = (kind == "thrust") and 1 or 0
-            if dir_x == 0 and dir_y == 0 then dir_frames = 0 end
-            if skill_mode then
-                -- Sword Skills (right grip + right trigger held = shift): swing DOWN = skill 1, UP = skill 2,
-                -- HORIZONTAL (either side) = skill 3. Every swing picks one of the three.
-                -- Only vertical vs sideways matters here (the forward part of a swing is ignored).
-                local fx, _, fz = rotate(hmd_r, 0, 0, -1)
-                local yaw = math.atan(fx, -fz)
-                local lat = vx * math.cos(-yaw) + vz * math.sin(-yaw)
-                -- direction in the (sideways, vertical) plane, forward part ignored: -90 = straight down, +90 = up,
-                -- 0 = horizontal (left or right). Three sectors cover the whole circle: always a skill.
-                local half = math.max(5.0, math.min(85.0, config.skill_sector or 50))
-                local ang = 0.0
-                if math.abs(lat) + math.abs(vy) > 0.3 then ang = math.deg(math.atan(vy, math.abs(lat))) end
-                local n
-                if ang <= -90.0 + half then n = 1 elseif ang >= 90.0 - half then n = 2 else n = 3 end
-                debug_log(string.format("skill direction: %.0f deg (sideways %.1f, vertical %.1f m/s, sector +-%.0f) -> skill %d", ang, lat, vy, half, n))
-                dir_frames = 0
-                skill_sel, skill_sel_until = n, os.clock() + 0.7
-                local sm = rawget(_G, "SAO_SKILLMAP")
-                local btn = (type(sm) == "table" and sm[n]) or config.skill_buttons[n]
-                face_frames = 0
-                if config.inject_input and btn then
-                    skill_tries = skill_tries + 1
-                    skill_seq = { t0 = os.clock(), n = n, btn = btn, kind = kind, id = skill_tries }
-                    holds = {}                             -- nothing else pending may mix into the combo
-                    local slots = rawget(_G, "SAO_SKILLSLOTS")
-                    log_line(string.format("[sao_motion] skill try #%d: skill %d (%s swing %.1f m/s, slot %s) -> LT alone %.2f s, LT+%s %.2f s, LT alone %.2f s",
-                        skill_tries, n, kind, last_speed, type(slots) == "table" and tostring(slots[n]) or "?", config.skill_pre, tostring(btn),
-                        config.skill_hold, config.skill_post))
-                    _G.SAO_SKILL_TRY = { id = skill_tries, n = n, btn = btn, t = os.clock() }   -- the HUD logs the game's reaction
-                end
-                event("skill", tostring(n) .. " (" .. kind .. ") -> shift + " .. tostring(btn))
-            elseif grip_held then
-                -- grip + swing = ALWAYS a strong attack (heavy button tap)
-                event("heavy", string.format("grip + swing %.1f m/s", last_speed))
-                press(config.buttons.heavy)
-            elseif shift_on then
-                -- trigger + swing = ALWAYS a posture-break attack (heavy button held = the charged / crush input)
-                if config.inject_input then holds[config.buttons.heavy] = os.clock() + config.crush_charge end
-                event("crush", string.format("trigger + swing %.1f m/s: heavy held %.2f s", last_speed, config.crush_charge))
-                haptic("right", 0.15, 0.9)
-            else
-                press(config.buttons.light)
-            end
-        end
-    end
-    prev_right = { x = rp.x, y = rp.y, z = rp.z }
 end
 
 -- ---------------------------------------------------------------------------
@@ -821,6 +886,11 @@ local function xinput_inner(state)
         log_line(string.format("[sao_motion] skill try #%d: sequence done (%.2f s)", skill_seq.id, now - skill_seq.t0))
         skill_seq = nil
     end
+    -- sample the swing in the poll too: an attack seen here is injected in this very poll
+    if config.enabled then
+        local okh, hmd_on = pcall(vr.is_hmd_active)
+        if okh and hmd_on then guarded("swing_poll", swing_sample, now) end
+    end
     if config.block_attack_buttons then
         if rb then pad.wButtons = pad.wButtons & ~rb end
         pad.bRightTrigger = 0
@@ -863,6 +933,7 @@ local function xinput_inner(state)
     end
 
     local function apply(name)
+        if atk_dbg.inj == nil and atk_dbg.btn == name and atk_dbg.t_cross ~= nil then atk_dbg.inj = now end
         if name == "LT" then pad.bLeftTrigger = 255
         elseif name == "RT" then pad.bRightTrigger = 255
         else
@@ -962,6 +1033,13 @@ local function xinput_inner(state)
         apply("LT")                                                -- shift for the whole sequence
         if e >= config.skill_pre and e < config.skill_pre + config.skill_hold then apply(skill_seq.btn) end
     end
+    -- a swing that came while the previous attack was still pressed: fire it now that the input is free
+    -- (this poll already sent the release, so the game sees a new press on the next poll)
+    if swing.buffered ~= nil and not attack_busy(now) then
+        local a = swing.buffered
+        swing.buffered = nil
+        if (now - a.t_cross) < 1.0 then fire_attack(a, now) end
+    end
 
     -- auto sprint: stick fully pushed for a moment = one sprint press
     if config.auto_sprint and config.buttons.sprint and not seq then
@@ -1040,10 +1118,22 @@ local function draw_ui()
     slider("Posture-break attack: heavy button held (s)", "crush_charge", 0.2, 2.0)
     slider("Skill: shift alone before the button (s)", "skill_pre", 0.0, 0.4)
     slider("Skill: button held (s)", "skill_hold", 0.05, 0.6)
-    slider("Swing cooldown (s)", "swing_cooldown", 0.1, 1.0)
+    slider("Next attack armed when the hand slows below this part of the speed", "rearm_ratio", 0.3, 0.9)
+    slider("Shortest time between two attacks (s)", "rearm_gap", 0.05, 0.5)
     slider("Consumables: hand movement to pick (m)", "consume_move", 0.03, 0.20)
     slider("Consumables: seconds in one direction to change the item", "consume_assign", 0.6, 4.0)
     imgui.separator()
+    if imgui.collapsing_header("Attacks debug") then
+        imgui.text(string.format("Right hand speed now %.2f m/s (threshold %.1f, armed %s)   attacks %d",
+            last_speed, config.swing_speed, tostring(swing.armed), counters.swing or 0))
+        imgui.text(string.format("Modifiers: grip %s  trigger %s  -> %s", grip_held and "HELD" or "-", shift_on and "HELD" or "-",
+            (grip_held and shift_on) and "skill" or grip_held and "strong" or shift_on and "posture break" or "normal"))
+        imgui.text(string.format("Last attack: %s at %.1f m/s (grip %s, trigger %s)%s", atk_dbg.decision, atk_dbg.speed,
+            tostring(atk_dbg.grip), tostring(atk_dbg.trig), atk_dbg.angle and string.format(", angle %.0f deg", atk_dbg.angle) or ""))
+        imgui.text(string.format("Swing over threshold -> button sent to the game: %s",
+            (atk_dbg.inj and atk_dbg.t_cross) and string.format("%.0f ms", (atk_dbg.inj - atk_dbg.t_cross) * 1000) or "-"))
+        imgui.text(string.format("Button held %.2f s per attack (game frame %.0f ms)", attack_press_time(), swing.frame_dt * 1000))
+    end
     imgui.text(string.format("Input: %s   left hand moved %.2f sideways, %.2f up   selector %s",
         gate.raw and ("game's own (" .. gate.why .. ")") or "VR gestures", lh_lat - con_ox, lh_up - con_oy, tostring(con_sel)))
     imgui.text(string.format("Right hand speed: %.2f m/s   last: %s   swings %d", last_speed, last_event, counters.swing or 0))
