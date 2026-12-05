@@ -1,4 +1,4 @@
--- SAO: Echoes of Aincrad - VR motion controls + first person camera (hot-reloaded by the loader)
+﻿-- SAO: Echoes of Aincrad - VR motion controls + first person camera (hot-reloaded by the loader)
 --
 -- The module registers no callbacks itself; the loader calls tick, xinput and draw_ui.
 --
@@ -30,7 +30,7 @@ local defaults = {
     x_hold = 0.3,                -- LEFT X: tap = items (game B), held this long = interact (doors / talk / checkpoints)
     skill_speed = 2.2,           -- m/s needed for a skill swing (right trigger held)
     swing_speed = 4.5,           -- m/s needed for an attack swing
-    strong_speed = 7.2,          -- m/s needed (with the right grip held) for a STRONG attack: clearly faster than a normal swing
+    strong_speed = 4.5,          -- m/s needed (with the right grip held) for a STRONG attack: clearly faster than a normal swing
     swing_cooldown = 0.5,
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
@@ -333,7 +333,7 @@ local function tick_inner(delta)
                 haptic("right", 0.15, 0.9)
                 grip_since = os.clock() + 999          -- one charged attack per grip hold
                 grip_ready = false
-            elseif grip_held and last_speed >= (config.strong_speed or 7.2) then
+            elseif grip_held and last_speed >= (config.strong_speed or 4.5) then
                 event("heavy", string.format("grip + fast swing %.1f m/s", last_speed))
                 press(config.buttons.heavy)
             else
