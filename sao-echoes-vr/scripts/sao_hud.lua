@@ -15,6 +15,9 @@ local SCAN_INTERVAL = 0.5
 local defaults = {
     -- Fraction of the UI width/height pulled inward on every edge (0.10 = 10%).
     safe_margin = 0.10,
+    -- UEVR wraps the 2D UI on a cylinder; a smaller angle pulls the left/right edges toward you.
+    -- The existing profile uses 90, which pushes edge UI too far out. 0 = leave UEVR's value alone.
+    ui_cylinder_angle = 65.0,
     -- Log all widget names so patterns can be tuned. Turn off once rules are final.
     discovery = true,
     -- pattern: Lua pattern matched against the lowercase widget full name.
@@ -100,6 +103,17 @@ local function set_translation(widget, x, y)
     end
 end
 
+-- Global UI geometry (applies to the whole 2D UI quad, independent of widget names)
+local function apply_ui_geometry()
+    local angle = config.ui_cylinder_angle or 0
+    if angle > 0 then
+        pcall(function()
+            uevr.params.vr:set_mod_value("UI_Cylinder_Angle", string.format("%.3f", angle))
+        end)
+    end
+end
+apply_ui_geometry()
+
 -- ---------------------------------------------------------------------------
 -- Main scan
 -- ---------------------------------------------------------------------------
@@ -151,6 +165,13 @@ uevr.sdk.callbacks.on_draw_ui(function()
     local changed, value = imgui.slider_float("Safe margin (all UI)", config.safe_margin, 0.0, 0.30)
     if changed then
         config.safe_margin = value
+        save_config()
+    end
+
+    local a_changed, a_value = imgui.slider_float("UI cylinder angle (lower = edges closer)", config.ui_cylinder_angle or 90.0, 30.0, 120.0)
+    if a_changed then
+        config.ui_cylinder_angle = a_value
+        apply_ui_geometry()
         save_config()
     end
 
