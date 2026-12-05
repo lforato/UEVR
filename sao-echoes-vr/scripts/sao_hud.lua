@@ -1,27 +1,29 @@
 -- SAO: Echoes of Aincrad - VR HUD layout (UEVR Lua plugin)
--- Step 1: add margins so on-screen UI sits further from the screen edges
--- (the VR field of view is narrower than a monitor), WITHOUT shrinking it.
+-- Step 1: bring the on-screen UI toward the centre (the VR field of view is narrower than a monitor),
+-- WITHOUT shrinking it.
 --
 -- How it works (built from the game's real widget names):
---   The in-game HUD is one live widget, WBP_Cockpit, whose direct children are the HUD pieces
---   (Minimap, Information, PlayerUnitGauge_*, DPadGuide/ItemBelt, ...). Each child sits in a
---   canvas slot with an anchor (0 = left/top edge, 1 = right/bottom edge, 0.5 = centre).
---   For every child we read that anchor and push it inward:
---       dx = (0.5 - anchor_x) * 2 * margin_x * UI_width      (left edge -> +x, right edge -> -x)
---       dy = (0.5 - anchor_y) * 2 * margin_y * UI_height     (top edge  -> +y, bottom edge -> -y)
---   Centred or full-screen elements get ~0, so only edge-hugging UI moves.
---   Optional per-element extras (rules) are added on top, e.g. minimap a bit further in.
+--   The in-game HUD is one live widget, WBP_Cockpit, whose direct children are the HUD pieces:
+--     FaceButtonGuide = attack / skill icons (bottom-right)
+--     DPadGuide       = consumables belt (bottom-left)
+--     Minimap, Information (pickup notices), SystemAnnounceBox, PurposeLogs, PlayerUnitGauge_*, ...
+--   Two layers of positioning, both applied with SetRenderTranslation:
+--     1. General margin: each child's canvas anchor is read (0 = left/top edge, 1 = right/bottom edge,
+--        0.5 = centre) and the child is pushed inward by margin_x / margin_y.
+--     2. Per-element rules: a fixed offset (fixed_x / fixed_y, fractions of the UI width / height,
+--        +x = right, +y = down) for elements that need to sit much closer to the middle.
+--   All offsets are tunable live from the UEVR overlay and are saved.
 --
 -- Only LIVE widgets (/Engine/Transient...) are touched. Template copies (/Game/...) are ignored.
 
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 3
+local CONFIG_VERSION = 4
 
 local defaults = {
     config_version = CONFIG_VERSION,
-    -- Margin from each screen edge, as a fraction of the UI width / height (0.08 = 8%).
+    -- General margin from each screen edge, as a fraction of the UI width / height.
     margin_x = 0.08,
     margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
@@ -31,19 +33,23 @@ local defaults = {
         "LockOnCursor", "DangerEffect", "FadeEffect", "BossDefeated", "SpectatorModeWidget",
         "ChatShortcutWheel", "EmoteShortcutWheel", "WarpWheel",
     },
-    -- Extra per-element nudges on top of the general margin.
-    -- child   : variable name of a direct child of WBP_Cockpit (or toplevel = class name of a
-    --           widget owned by the game instance, e.g. WBP_MessageWindow).
-    -- extra_x / extra_y : additional margin as a fraction of UI width/height, applied toward the
-    --           centre by the anchor side (positive = further in).
-    -- fallback_ax / fallback_ay : anchor used only if the slot anchor cannot be read
-    --           (0 = left/top, 1 = right/bottom).
+    -- child    : variable name of a direct child of WBP_Cockpit
+    -- toplevel : class name of a widget owned by the game instance (no _C suffix)
+    -- extra_x / extra_y : additional general margin for this element (fraction of UI size, inward)
+    -- fixed_x / fixed_y : fixed offset on top (fraction of UI size, +x right, +y down)
+    -- fallback_ax / fallback_ay : anchor used if the slot anchor cannot be read (0..1)
     rules = {
-        { name = "minimap",       child = "Minimap",           extra_x = 0.03, extra_y = 0.0, fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
-        { name = "notifications", child = "Information",       extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
-        { name = "system_notice", child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
-        { name = "quest_log",     child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
-        { name = "chat_dialog",   toplevel = "WBP_MessageWindow", extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
+        { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): bring toward centre, raise a bit.
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.22, fixed_y = -0.04, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.22,  fixed_y = -0.04, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
+        -- Character conversation windows sat too far right: shift them left (anchor unreadable, so fixed only).
+        { name = "dialogue_message", toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_window",  toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
     },
 }
 
@@ -163,20 +169,22 @@ end
 local function process_widget(widget, full, w, h)
     -- direct child of the live cockpit:  ...WBP_Cockpit_C_123.WidgetTree_456.<Child>
     local child = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.([%w_]+)$")
-    -- top-level widget owned by the game instance:  ...BP_RODGameInstance_C_1.<Class>_C_2
-    local top = full:match("BP_RODGameInstance_C_%d+%.([%w_]+)_C_%d+$")
+    -- class of the last path segment, e.g. ...BP_RODGameInstance_C_1.WBP_DialogWindow_C_2 -> WBP_DialogWindow
+    local top = full:match("%.([%w_]+)_C_%d+$")
 
-    if child == nil and top ~= "WBP_MessageWindow" then return end
     if child ~= nil and in_list(config.skip_children, child) then return end
 
     local rule = find_rule(child, top)
+    -- Only cockpit children get the general margin; other widgets move only if a rule targets them
+    if child == nil and rule == nil then return end
     local name = child or top
 
     -- Anchor: read from the canvas slot (cached), else rule fallback, else leave alone
     local addr = widget:get_address()
     local cached = anchor_cache[addr]
     if cached == nil then
-        local ax, ay = read_anchor(widget)
+        local ax, ay = nil, nil
+        if child ~= nil then ax, ay = read_anchor(widget) end
         if ax ~= nil then
             cached = { ax = ax, ay = ay, ok = true }
             status.anchors_ok = status.anchors_ok + 1
@@ -184,25 +192,30 @@ local function process_widget(widget, full, w, h)
         elseif rule then
             cached = { ax = rule.fallback_ax or 0.5, ay = rule.fallback_ay or 0.5, ok = false }
             status.anchors_failed = status.anchors_failed + 1
-            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor unreadable, using fallback (%.2f, %.2f)", name, cached.ax, cached.ay))
+            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor not read, using fallback (%.2f, %.2f)", name, cached.ax, cached.ay))
         else
             cached = { ax = 0.5, ay = 0.5, ok = false }
             status.anchors_failed = status.anchors_failed + 1
-            log_once("anchor_" .. name, "[sao_hud] " .. name .. " anchor unreadable, left in place")
+            log_once("anchor_" .. name, "[sao_hud] " .. name .. " anchor not read, left in place")
         end
         anchor_cache[addr] = cached
     end
 
     local mx, my = config.margin_x, config.margin_y
+    local fx, fy = 0.0, 0.0
     if rule then
         mx = mx + (rule.extra_x or 0)
         my = my + (rule.extra_y or 0)
+        fx = rule.fixed_x or 0
+        fy = rule.fixed_y or 0
     end
-
-    -- Top-level widgets (the message window) are not in the cockpit canvas: only apply when a rule says so
-    if child == nil and rule == nil then return end
+    -- Widgets outside the cockpit canvas (dialogues) get no general margin, only their fixed offset
+    if child == nil then mx, my = 0.0, 0.0 end
 
     local dx, dy = inward_offset(cached.ax, cached.ay, mx, my, w, h)
+    dx = dx + fx * w
+    dy = dy + fy * h
+
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
         if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
@@ -252,18 +265,18 @@ uevr.sdk.callbacks.on_pre_engine_tick(function(engine, delta)
 end)
 
 -- ---------------------------------------------------------------------------
--- UEVR overlay: tune the margins live and save them
+-- UEVR overlay: tune positions live and save them
 -- ---------------------------------------------------------------------------
 uevr.sdk.callbacks.on_draw_ui(function()
-    imgui.text("SAO Echoes of Aincrad - HUD margins")
+    imgui.text("SAO Echoes of Aincrad - HUD layout")
 
-    local x_changed, x_value = imgui.slider_float("Side margin (fraction of width)", config.margin_x, 0.0, 0.25)
+    local x_changed, x_value = imgui.slider_float("Side margin (all HUD)", config.margin_x, 0.0, 0.25)
     if x_changed then
         config.margin_x = x_value
         save_config()
     end
 
-    local y_changed, y_value = imgui.slider_float("Top/bottom margin (fraction of height)", config.margin_y, 0.0, 0.25)
+    local y_changed, y_value = imgui.slider_float("Top/bottom margin (all HUD)", config.margin_y, 0.0, 0.25)
     if y_changed then
         config.margin_y = y_value
         save_config()
@@ -276,20 +289,36 @@ uevr.sdk.callbacks.on_draw_ui(function()
     end
 
     imgui.separator()
-    imgui.text(string.format("Live widgets: %d   cockpit found: %d   HUD pieces moved: %d",
+    imgui.text(string.format("Live widgets: %d   cockpit found: %d   pieces moved: %d",
         status.scanned, status.cockpit, status.moved))
-    imgui.text(string.format("Anchors read from slots: %d   failed (fallback used): %d",
+    imgui.text(string.format("Anchors read: %d   not read (fallback): %d",
         status.anchors_ok, status.anchors_failed))
     if status.cockpit == 0 then
         imgui.text("HUD not found yet - start playing (not just the menu).")
     end
-    for _, rule in ipairs(config.rules) do
-        local e_changed, e_value = imgui.checkbox(
-            string.format("%s  extra %.0f%%  matched: %d", rule.name, (rule.extra_x or 0) * 100, status.matches[rule.name] or 0),
-            rule.enabled)
-        if e_changed then
-            rule.enabled = e_value
-            save_config()
+
+    if imgui.collapsing_header("Tune each element (X: - left / + right, Y: - up / + down)") then
+        for _, rule in ipairs(config.rules) do
+            imgui.separator()
+            local e_changed, e_value = imgui.checkbox(
+                string.format("%s  (matched: %d)##en_%s", rule.name, status.matches[rule.name] or 0, rule.name),
+                rule.enabled)
+            if e_changed then
+                rule.enabled = e_value
+                save_config()
+            end
+
+            local fx_changed, fx_value = imgui.slider_float("X##x_" .. rule.name, rule.fixed_x or 0.0, -0.5, 0.5)
+            if fx_changed then
+                rule.fixed_x = fx_value
+                save_config()
+            end
+
+            local fy_changed, fy_value = imgui.slider_float("Y##y_" .. rule.name, rule.fixed_y or 0.0, -0.5, 0.5)
+            if fy_changed then
+                rule.fixed_y = fy_value
+                save_config()
+            end
         end
     end
 end)
