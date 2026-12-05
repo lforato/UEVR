@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 7
+local CONFIG_VERSION = 8
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -57,12 +57,12 @@ local defaults = {
         -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
         -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
         -- corner so shrinking keeps the outer corner in place.
-        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
         -- Button hint text ("Standard Light Attacks" ...): anchor unreadable, so same shift as the skills /
         -- consumables next to them, which keeps the game's own arrangement.
-        { name = "button_hints_right", child = "ButtonGuideRight", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "button_hints_left",  child = "ButtonGuideLeft",  extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "button_hints_right", child = "ButtonGuideRight", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "button_hints_left",  child = "ButtonGuideLeft",  extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
         { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.03,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
