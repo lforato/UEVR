@@ -1,6 +1,9 @@
 #include <format>
 #include <string>
 #include <cstdint>
+#include <cstring>
+#include <algorithm>
+#include <vector>
 
 #include <utility/String.hpp>
 
@@ -31,6 +34,202 @@ uevr::API::UScriptStruct* get_rotator_struct() {
     }();
 
     return rotator_struct;
+}
+
+// ---------------------------------------------------------------------------------------------
+// FText support.
+// FText is never constructed, copied or destroyed by hand here: every operation goes through the
+// engine's own reflected UKismetTextLibrary functions via ProcessEvent:
+//   Conv_StringToText(FString) -> FText   (FText::FromString, creates a new owned FText)
+//   Conv_TextToString(FText)   -> FString (FText::ToString)
+//   GetEmptyText()             -> FText   (used to RELEASE an FText we own: the generated thunk does
+//                                          `*(FText*)Result = ...`, i.e. an FText assignment, which
+//                                          drops our reference properly; what remains in the slot is a
+//                                          reference to the engine's static empty text, which never dies)
+// The only layout assumption is that the first pointer of an FText is its TextData object pointer
+// (null means "no text data", which we refuse to hand to the engine).
+// ---------------------------------------------------------------------------------------------
+namespace {
+struct TextLibrary {
+    uevr::API::UObject* cdo{nullptr};
+    uevr::API::UFunction* text_to_string{nullptr};
+    uevr::API::UFunction* string_to_text{nullptr};
+    uevr::API::UFunction* empty_text{nullptr};
+    size_t ftext_size{0};
+};
+
+const TextLibrary* get_text_library() {
+    static TextLibrary lib{};
+    static bool resolved{false};
+
+    if (resolved) {
+        return &lib;
+    }
+
+    const auto c = uevr::API::get()->find_uobject<uevr::API::UClass>(L"Class /Script/Engine.KismetTextLibrary");
+
+    if (c == nullptr) {
+        return nullptr; // try again next time (engine might not be fully initialized yet)
+    }
+
+    lib.cdo = c->get_class_default_object();
+    lib.text_to_string = c->find_function(L"Conv_TextToString");
+    lib.string_to_text = c->find_function(L"Conv_StringToText");
+    lib.empty_text = c->find_function(L"GetEmptyText");
+
+    if (lib.cdo == nullptr || lib.text_to_string == nullptr || lib.string_to_text == nullptr || lib.empty_text == nullptr) {
+        return nullptr;
+    }
+
+    // GetEmptyText's parameter block is exactly one FText (the return value).
+    lib.ftext_size = (size_t)lib.empty_text->get_properties_size();
+
+    if (lib.ftext_size < 0x10 || lib.ftext_size > 0x40) {
+        return nullptr;
+    }
+
+    resolved = true;
+    return &lib;
+}
+
+const TextLibrary& require_text_library() {
+    const auto lib = get_text_library();
+
+    if (lib == nullptr) {
+        throw sol::error("FText support unavailable: KismetTextLibrary (Conv_TextToString/Conv_StringToText/GetEmptyText) not found");
+    }
+
+    return *lib;
+}
+
+std::vector<uint8_t> make_param_block(uevr::API::UFunction* fn) {
+    const auto ps = (size_t)std::max<int32_t>(fn->get_properties_size(), 0);
+    return std::vector<uint8_t>(((ps + 15) / 16) * 16 + 16, 0);
+}
+
+size_t param_offset(uevr::API::UFunction* fn, const wchar_t* name) {
+    const auto prop = fn->find_property(name);
+
+    if (prop == nullptr) {
+        throw sol::error(std::format("FText support: parameter '{}' not found", ::utility::narrow(name)));
+    }
+
+    return (size_t)prop->get_offset();
+}
+
+bool ftext_has_data(const void* ftext) {
+    return ftext != nullptr && *(void* const*)ftext != nullptr;
+}
+}
+
+bool is_ftext_supported() {
+    return get_text_library() != nullptr;
+}
+
+std::wstring ftext_to_wstring(const void* ftext) {
+    if (!ftext_has_data(ftext)) {
+        return L"";
+    }
+
+    const auto& lib = require_text_library();
+    static const auto in_offset = param_offset(lib.text_to_string, L"InText");
+    static const auto ret_offset = param_offset(lib.text_to_string, L"ReturnValue");
+
+    auto params = make_param_block(lib.text_to_string);
+
+    // Non-owning bitwise view of the caller's FText. The native thunk only reads/copies it
+    // (balanced ref count), so we must NOT release it afterwards.
+    memcpy(&params[in_offset], ftext, lib.ftext_size);
+    lib.text_to_string->call(lib.cdo, params.data());
+    memset(&params[in_offset], 0, lib.ftext_size);
+
+    auto& fstr = *(uevr::API::TArray<wchar_t>*)&params[ret_offset];
+    std::wstring result{};
+
+    if (fstr.data != nullptr && fstr.count > 0) {
+        size_t len = (size_t)fstr.count;
+
+        if (fstr.data[len - 1] == L'\0') {
+            --len;
+        }
+
+        result.assign(fstr.data, len);
+    }
+
+    fstr.~TArray(); // FString allocated by the engine with FMalloc; TArray dtor frees it via FMalloc
+    return result;
+}
+
+void release_ftext(void* ftext) {
+    if (!ftext_has_data(ftext)) {
+        return;
+    }
+
+    const auto lib = get_text_library();
+
+    if (lib == nullptr) {
+        return; // cannot release safely; leak instead of crashing
+    }
+
+    static const auto ret_offset = param_offset(lib->empty_text, L"ReturnValue");
+    auto params = make_param_block(lib->empty_text);
+
+    // Move our owned FText into the return slot; the thunk assigns FText::GetEmpty() over it,
+    // which releases our reference through the engine's own TSharedRef code.
+    memcpy(&params[ret_offset], ftext, lib->ftext_size);
+    memset(ftext, 0, lib->ftext_size);
+    lib->empty_text->call(lib->cdo, params.data());
+    // params now holds a reference to the static empty text; intentionally not released.
+}
+
+void assign_ftext(void* dest, const std::wstring& str) {
+    const auto& lib = require_text_library();
+    static const auto in_offset = param_offset(lib.string_to_text, L"InString");
+    static const auto ret_offset = param_offset(lib.string_to_text, L"ReturnValue");
+
+    auto params = make_param_block(lib.string_to_text);
+
+    // Non-owning FString pointing at our buffer; the thunk copies it.
+    std::vector<wchar_t> buffer(str.begin(), str.end());
+    buffer.push_back(L'\0');
+
+    auto& fstr = *(uevr::API::TArray<wchar_t>*)&params[in_offset];
+    fstr.data = buffer.data();
+    fstr.count = (int32_t)buffer.size();
+    fstr.capacity = fstr.count;
+
+    lib.string_to_text->call(lib.cdo, params.data());
+
+    // Never let the TArray destructor free our std::vector buffer.
+    fstr.data = nullptr;
+    fstr.count = 0;
+    fstr.capacity = 0;
+
+    void* new_text = &params[ret_offset];
+
+    if (!ftext_has_data(new_text)) {
+        throw sol::error("Conv_StringToText returned an empty FText");
+    }
+
+    // Swap the new (owned) FText in, then release whatever the destination held before.
+    std::vector<uint8_t> old(lib.ftext_size);
+    memcpy(old.data(), dest, lib.ftext_size);
+    memcpy(dest, new_text, lib.ftext_size); // ownership moves to dest
+    release_ftext(old.data());
+}
+
+bool is_object_valid(uevr::API::UObject* obj) {
+    if (obj == nullptr || !uevr::API::UObjectHook::exists(obj)) {
+        return false;
+    }
+
+    // Only dereference after exists() confirmed the pointer is a live entry of GUObjectArray.
+    // UObjectBase layout (stable since UE4.0): vtable, EObjectFlags ObjectFlags, ...
+    constexpr uint32_t RF_BeginDestroyed = 0x00008000;
+    constexpr uint32_t RF_FinishDestroyed = 0x00010000;
+    const auto flags = *(uint32_t*)((uintptr_t)obj + sizeof(void*));
+
+    return (flags & (RF_BeginDestroyed | RF_FinishDestroyed)) == 0;
 }
 
 bool is_ue5() {
@@ -138,6 +337,9 @@ sol::object prop_to_object(sol::this_state s, void* self, uevr::API::FProperty* 
         }
         return sol::make_object(s, std::wstring(str.data, str.count));
     }
+    case L"TextProperty"_fnv:
+        // FText is returned to Lua as a plain string (FText::ToString semantics).
+        return sol::make_object(s, ftext_to_wstring((void*)((uintptr_t)self + offset)));
     case L"InterfaceProperty"_fnv:
     case L"ObjectProperty"_fnv:
         if (*(uevr::API::UObject**)((uintptr_t)self + offset) == nullptr) {
@@ -534,9 +736,37 @@ void set_property(sol::this_state s, void* self, uevr::API::UStruct* owner_c, ue
 
         return;
     }
-    };
+    case L"TextProperty"_fnv:
+    {
+        // Lua string -> FText::FromString (via Conv_StringToText). nil -> empty text (never a zeroed FText).
+        // Any FText previously stored at the destination is released properly.
+        std::wstring str{};
 
-    // NONE
+        if (value.is<sol::lua_nil_t>()) {
+            str.clear();
+        } else if (value.get_type() == sol::type::string) {
+            str = value.as<std::wstring>();
+        } else if (value.get_type() == sol::type::number) {
+            str = ::utility::widen(std::format("{}", value.as<double>()));
+        } else {
+            throw sol::error("Invalid argument type for FText (expected string)");
+        }
+
+        assign_ftext((void*)((uintptr_t)self + offset), str);
+        return;
+    }
+    default:
+        // nil leaves the zero-initialized value in place, which is a valid empty value for
+        // containers (Map/Set), delegates and soft/weak references. Anything else cannot be
+        // marshalled: throw so call_function never runs a UFunction with a garbage parameter.
+        if (value.is<sol::lua_nil_t>()) {
+            return;
+        }
+
+        throw sol::error(std::format("[set_property] unsupported property type: {} (property '{}')",
+            ::utility::narrow(propc->get_fname()->to_string()),
+            ::utility::narrow(desc->get_fname()->to_string())));
+    };
 }
 
 void set_property(sol::this_state s, uevr::API::UObject* self, const std::wstring& name, sol::object value, std::vector<std::unique_ptr<wchar_t[]>>* dynamic_strings) {
@@ -578,6 +808,24 @@ sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API
     std::vector<std::vector<uevr::API::UObject*>> dynamic_object_arrays{};
     std::unordered_map<uevr::API::FProperty*, size_t> prop_to_arg_index{}; // For out parameters
 
+    // Every top-level FText in the parameter block is owned by us (inputs we created with
+    // assign_ftext, outputs/return values written by the callee). Release them all when we leave,
+    // on success or on error, AFTER the results have been converted to Lua strings.
+    struct TextParamReleaser {
+        std::vector<uint8_t>& params;
+        std::vector<size_t> offsets{};
+
+        ~TextParamReleaser() {
+            for (const auto offset : offsets) {
+                try {
+                    release_ftext(&params[offset]);
+                } catch (...) {
+                    // never throw from a destructor; worst case is a small leak
+                }
+            }
+        }
+    } text_releaser{params};
+
     for (auto arg_desc = fn_args; arg_desc != nullptr; arg_desc = arg_desc->get_next()) {
         const auto arg_c = arg_desc->get_class();
 
@@ -595,6 +843,10 @@ sol::object call_function(sol::this_state s, uevr::API::UObject* self, uevr::API
 
         if (!prop_desc->is_param()) {
             continue;
+        }
+
+        if (arg_c_name == L"TextProperty") {
+            text_releaser.offsets.push_back((size_t)prop_desc->get_offset());
         }
 
         if (prop_desc->is_return_param()) {
