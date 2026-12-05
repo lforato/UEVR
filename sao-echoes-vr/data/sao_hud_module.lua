@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 9
+local CONFIG_VERSION = 10
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -31,7 +31,10 @@ local defaults = {
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
     -- so the top row stays put in view while the bottom row ends up lower.
-    quad_drop = 0.15,
+    quad_drop = 0.30,
+    -- The top row can only be raised back this many UI pixels before it leaves the top of the image
+    -- (it only has about 46px of native margin + the general margin). Past that it drops a little in view.
+    comp_cap_px = 100,
     -- UEVR overlay options applied each time the script loads (UEVR config key -> value).
     -- These are the values tuned in the UEVR "Overlay Options" panel (Quad overlay).
     uevr_settings = {
@@ -292,7 +295,8 @@ local function process_widget(widget, full, w, h)
     dy = dy + fy * h
     -- Compensate the lowered HUD image: raise elements back up by how high they sit (1 - ay)
     local px_per_m = h / ((config.uevr_settings and config.uevr_settings.UI_Size) or 1.688)
-    dy = dy - (config.quad_drop or 0) * px_per_m * (1.0 - cached.ay)
+    local comp = math.min((config.quad_drop or 0) * px_per_m, config.comp_cap_px or 100)
+    dy = dy - comp * (1.0 - cached.ay)
 
     apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
