@@ -98,8 +98,8 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
         <circle class="part" cx="178" cy="118" r="13"/><text x="178" y="123" text-anchor="middle" class="m">B</text>
         <circle class="part" cx="155" cy="168" r="13"/><text x="155" y="173" text-anchor="middle" class="m">A</text>
         <circle class="part" cx="218" cy="236" r="8"/>
-        <path class="lead" d="M270 37 L380 37"/><text x="384" y="30" class="acc">Trigger</text><text x="384" y="46" class="m">Hold + swing = skills</text>
-        <path class="lead" d="M344 180 L390 180"/><text x="394" y="172" class="hold">Grip</text><text x="394" y="188">+ swing = strong; hold to buzz = charge</text>
+        <path class="lead" d="M270 37 L380 37"/><text x="384" y="30" class="acc">Trigger</text><text x="384" y="46" class="m">+ swing = break posture</text>
+        <path class="lead" d="M344 180 L390 180"/><text x="394" y="172" class="hold">Grip</text><text x="394" y="188">+ swing = strong; grip + trigger + swing = skills</text>
         <path class="lead" d="M262 170 L300 270"/><text x="262" y="292" class="acc">Stick</text><text x="262" y="308">Camera</text>
         <text x="320" y="292" class="m">Click: lock-on, twice:</text><text x="320" y="308" class="m">open the map (only way)</text>
         <path class="lead" d="M168 112 L90 96"/><text x="6" y="88" class="acc">B</text><text x="6" y="104">Dodge / quick skip</text>
@@ -125,15 +125,15 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
     </div>
 
     <div class="card">
-      <h3>Strong and charge attacks</h3><div class="tag">Right grip + swing</div>
-      <svg viewBox="0 0 440 220" role="img" aria-label="Hold the right grip and swing for a strong attack, or hold longer to charge">
+      <h3>Strong and posture-break attacks</h3><div class="tag">Right grip + swing, or right trigger + swing</div>
+      <svg viewBox="0 0 440 220" role="img" aria-label="Hold the right grip and swing for a strong attack; hold the right trigger and swing to break posture">
         <circle class="head" cx="150" cy="60" r="26"/><path class="head" d="M110 190 Q110 100 150 98 Q190 100 190 190 Z"/>
         <rect class="onh" x="228" y="130" width="22" height="34" rx="8" transform="rotate(-25 239 147)"/>
         <rect class="onh" x="300" y="150" width="14" height="46" rx="7"/><text x="322" y="176" class="hold">grip held</text>
         <path class="arrow" d="M260 120 L350 100"/><path class="arrow" d="M336 88 L352 100 L334 110"/>
         <text x="230" y="214" class="m">Quick: strong attack. Held until it buzzes: charge attack.</text>
       </svg>
-      <p class="note"><b>Strong attack:</b> hold the right grip and swing right away. <b>Charge (Crush) attack:</b> keep the grip held for about half a second until you feel a short buzz, then swing. Letting go of the grip without a swing does nothing. A swing without the grip is a normal attack.</p>
+      <p class="note"><b>Strong attack:</b> hold the right grip and swing. This is always a strong attack, however long the grip is held. <b>Posture-break attack:</b> hold the right trigger (not the grip) and swing. The heavy button is held for you (about 0.6 s, adjustable in the overlay). The grip or trigger alone does nothing. A swing with neither is a normal attack.</p>
     </div>
 
     <div class="card">
@@ -164,15 +164,15 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
   <h2>Items</h2>
   <div class="grid">
     <div class="card">
-      <h3>Sword Skills</h3><div class="tag">Hold the right trigger, then swing</div>
-      <svg viewBox="0 0 440 240" role="img" aria-label="Hold the right trigger: up or down is skill 1, sideways is skill 2, a stab forward is skill 3">
+      <h3>Sword Skills</h3><div class="tag">Hold the right grip AND the right trigger, then swing</div>
+      <svg viewBox="0 0 440 240" role="img" aria-label="Hold the right grip and trigger: down is skill 1, up is skill 2, sideways is skill 3">
         <circle class="head" cx="90" cy="40" r="22"/><path class="head" d="M58 130 Q58 74 90 70 Q122 74 122 130 Z"/>
-        <path class="arrow" d="M230 36 L230 116"/><path class="arrow" d="M218 50 L230 34 L242 50"/><path class="arrow" d="M218 102 L230 118 L242 102"/><text x="256" y="80" class="acc">Skill 1: swing up or down  (arrow pointing both ways)</text>
-        <path class="arrow" d="M200 160 L330 160"/><path class="arrow" d="M214 148 L198 160 L214 172"/><path class="arrow" d="M316 148 L332 160 L316 172"/><text x="200" y="146" class="acc">Skill 2: swing sideways  (arrow pointing both ways)</text>
-        <circle cx="210" cy="204" r="7" fill="var(--accent)"/><text x="232" y="209" class="acc">Skill 3: stab forward  (a dot)</text>
-        <rect class="onh" x="36" y="170" width="46" height="14" rx="7"/><text x="92" y="182" class="hold">trigger held</text>
+        <path class="arrow" d="M230 36 L230 116"/><path class="arrow" d="M218 50 L230 34 L242 50"/><path class="arrow" d="M218 102 L230 118 L242 102"/><text x="256" y="80" class="acc">Skill 1: swing down (down arrow) / Skill 2: swing up (up arrow)</text>
+        <path class="arrow" d="M200 160 L330 160"/><path class="arrow" d="M214 148 L198 160 L214 172"/><path class="arrow" d="M316 148 L332 160 L316 172"/><text x="200" y="146" class="acc">Skill 3: swing sideways  (arrow pointing both ways)</text>
+        <text x="232" y="209" class="acc">Every swing picks one of the three skills</text>
+        <rect class="onh" x="36" y="170" width="46" height="14" rx="7"/><text x="92" y="182" class="hold">grip + trigger held</text>
       </svg>
-      <p class="note">Hold the <b>right trigger</b> and swing. The three skills you have equipped show as three circles in one row on the right, only while the trigger is held: an up/down arrow, a left/right arrow and a dot. The other skill slots stay hidden. The one you use lights up blue. Skill 1 is a swing up or down, skill 2 a swing to the side, skill 3 a stab straight ahead. Only the trigger is held, never the grip. Assign the skills in the game&#39;s main menu.</p>
+      <p class="note">Hold the <b>right grip and the right trigger together</b> and swing (as fast as a normal attack). The three skills you have equipped show as three circles in one row on the right, only while both are held: a down arrow, an up arrow and a left/right arrow. The other skill slots stay hidden. The one you use lights up blue. Skill 1 is a swing down, skill 2 a swing up, skill 3 a swing to the side. The skill needs enough mana. Assign the skills in the game&#39;s main menu.</p>
     </div>
 
     <div class="card">
@@ -205,11 +205,11 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
       <div class="scroll"><table>
         <tr><th>You do</th><th>The game gets</th></tr>
         <tr><td>Swing the sword</td><td>Light attack (RB)</td></tr>
-        <tr><td>Hold right grip and swing at once</td><td>Strong attack (RT)</td></tr>
-        <tr><td>Hold right grip until it buzzes, then swing</td><td>Charge / Crush Attack (RT held briefly, then released)</td></tr>
-        <tr><td>Hold right trigger, swing up or down</td><td>Sword Skill 1 (shift + the 1st equipped skill button)</td></tr>
-        <tr><td>Hold right trigger, swing sideways</td><td>Sword Skill 2 (shift + the 2nd equipped skill button)</td></tr>
-        <tr><td>Hold right trigger, stab forward</td><td>Sword Skill 3 (shift + the 3rd equipped skill button)</td></tr>
+        <tr><td>Hold right grip and swing</td><td>Strong attack (RT)</td></tr>
+        <tr><td>Hold right trigger and swing</td><td>Posture-break attack (RT held about 0.6 s, then released)</td></tr>
+        <tr><td>Hold right grip + trigger, swing down</td><td>Sword Skill 1 (shift + the 1st equipped skill button)</td></tr>
+        <tr><td>Hold right grip + trigger, swing up</td><td>Sword Skill 2 (shift + the 2nd equipped skill button)</td></tr>
+        <tr><td>Hold right grip + trigger, swing sideways</td><td>Sword Skill 3 (shift + the 3rd equipped skill button)</td></tr>
         <tr><td>Hold left grip</td><td>Guard (LB)</td></tr>
         <tr><td>Lean or step away fast (B also works)</td><td>Dodge / quick skip (game X)</td></tr>
         <tr><td>Tap left trigger</td><td>Recovery crystal (D-pad Down)</td></tr>

@@ -23,12 +23,14 @@ local defaults = {
     consume_tap = 0.35,          -- a trigger press shorter than this with no hand movement = recovery crystal
     consume_assign = 2.0,        -- seconds the hand stays in one direction = open that slot's "change item"
     skill_buttons = { "RB", "RT", "A" },  -- fallback buttons (with shift) for skill 1 / 2 / 3 if the HUD has not reported the equipped slots
-    crush_hold = 0.6,            -- seconds the right grip is held before a swing becomes a charged (Crush) attack
-    crush_charge = 0.6,          -- seconds the heavy button is held down for the charged attack, then released
+    crush_charge = 0.6,          -- RIGHT TRIGGER + swing = posture-break attack: seconds the heavy button is held down
+    skill_pre = 0.12,            -- skill sequence: shift (LT) alone this long before the skill button ...
+    skill_hold = 0.25,           -- ... the skill button held this long ...
+    skill_post = 0.10,           -- ... then shift released this long after the button
     map_double = 0.45,           -- right stick pressed twice within this many seconds = map
     press_time = 0.12,           -- seconds an injected button stays down
     x_hold = 0.3,                -- LEFT X: tap = items (game B), held this long = interact (doors / talk / checkpoints)
-    skill_speed = 2.2,           -- m/s needed for a skill swing (right trigger held)
+    skill_speed = 4.5,           -- m/s needed for a skill swing (grip + trigger held): same as a normal attack
     swing_speed = 4.5,           -- m/s needed for an attack swing
     strong_speed = 4.5,          -- m/s needed (with the right grip held) for a STRONG attack: clearly faster than a normal swing
     swing_cooldown = 0.5,
@@ -61,6 +63,13 @@ do
     if loaded ~= nil and loaded.config_version == CONFIG_VERSION and loaded.buttons ~= nil then
         config = loaded
         for k, v in pairs(defaults) do if config[k] == nil then config[k] = v end end
+        if config.scheme ~= 2 then
+            -- new controls (grip / trigger / grip+trigger): skills as permissive as a normal attack
+            config.scheme = 2
+            config.skill_speed = config.swing_speed
+            config.crush_hold = nil
+            pcall(json.dump_file, CONFIG_FILE, config, 4)
+        end
     else
         json.dump_file(CONFIG_FILE, defaults, 4)
     end
@@ -147,6 +156,12 @@ local grip_r = false
 local grip_since, grip_ready = nil, false
 local shift_on, trig_r = false, false
 local skill_sel, skill_sel_until = nil, 0.0
+local skill_mode = false                         -- right grip AND right trigger held = sword skills (game shift)
+-- one skill = a timed sequence: shift alone, then shift + button, then shift alone, then nothing.
+-- While it runs nothing else is sent (no dodge / guard / stick / attack), so the game sees a clean combo.
+local skill_seq = nil                            -- { t0, n, btn, kind }
+local function seq_running(now) return skill_seq ~= nil and (now - skill_seq.t0) < (config.skill_pre + config.skill_hold + config.skill_post) end
+local skill_tries = 0
 local lh_lat, lh_up = 0.0, 0.0                  -- LEFT hand: sideways of the head / height relative to the head (m, head frame)
 local lh_valid = false
 local con_ox, con_oy = 0.0, 0.0                 -- where the left hand was when the left trigger went down
@@ -319,7 +334,8 @@ local function tick_inner(delta)
         local fx0, _, fz0 = rotate(hmd_r, 0, 0, -1)
         local forward = hvx * fx0 + hvz * fz0
         local hspeed = math.sqrt(hvx * hvx + hvz * hvz)
-        if hspeed > config.dodge_speed and forward < hspeed * 0.5 and dodge_cd <= 0.0 and not con_active then
+        if hspeed > config.dodge_speed and forward < hspeed * 0.5 and dodge_cd <= 0.0 and not con_active
+                and not skill_mode and not seq_running(os.clock()) then
             dodge_cd = config.dodge_cooldown
             event("dodge", string.format("%.1f m/s", hspeed))
             haptic("left", 0.1, 0.5)
@@ -333,7 +349,8 @@ local function tick_inner(delta)
     if prev_right ~= nil then
         local vx, vy, vz = (rp.x - prev_right.x) / delta, (rp.y - prev_right.y) / delta, (rp.z - prev_right.z) / delta
         last_speed = math.sqrt(vx * vx + vy * vy + vz * vz)
-        if last_speed > (shift_on and config.skill_speed or config.swing_speed) and swing_cooldown <= 0.0 then
+        local busy = seq_running(os.clock())
+        if not busy and last_speed > (skill_mode and config.skill_speed or config.swing_speed) and swing_cooldown <= 0.0 then
             local kind = classify_swing(vx, vy, vz, hmd_r)
             swing_cooldown = config.swing_cooldown
             event("swing", string.format("%s %.1f m/s", kind, last_speed))
@@ -343,9 +360,9 @@ local function tick_inner(delta)
             dir_x = (kind == "slash_left") and -1 or (kind == "slash_right") and 1 or 0
             dir_y = (kind == "thrust") and 1 or 0
             if dir_x == 0 and dir_y == 0 then dir_frames = 0 end
-            if shift_on then
-                -- Sword Skills (right trigger held = shift): up/down = skill 1, sideways = skill 2, stab = skill 3
-                -- trigger + swing DOWN = skill 1, UP = skill 2, HORIZONTAL (either side) = skill 3.
+            if skill_mode then
+                -- Sword Skills (right grip + right trigger held = shift): swing DOWN = skill 1, UP = skill 2,
+                -- HORIZONTAL (either side) = skill 3. Every swing picks one of the three.
                 -- Only vertical vs sideways matters here (the forward part of a swing is ignored).
                 local fx, _, fz = rotate(hmd_r, 0, 0, -1)
                 local yaw = math.atan(fx, -fz)
@@ -356,20 +373,27 @@ local function tick_inner(delta)
                 skill_sel, skill_sel_until = n, os.clock() + 0.7
                 local sm = rawget(_G, "SAO_SKILLMAP")
                 local btn = (type(sm) == "table" and sm[n]) or config.skill_buttons[n]
+                face_frames = 0
+                if config.inject_input and btn then
+                    skill_tries = skill_tries + 1
+                    skill_seq = { t0 = os.clock(), n = n, btn = btn, kind = kind, id = skill_tries }
+                    holds = {}                             -- nothing else pending may mix into the combo
+                    local slots = rawget(_G, "SAO_SKILLSLOTS")
+                    log_line(string.format("[sao_motion] skill try #%d: skill %d (%s swing %.1f m/s, slot %s) -> LT alone %.2f s, LT+%s %.2f s, LT alone %.2f s",
+                        skill_tries, n, kind, last_speed, type(slots) == "table" and tostring(slots[n]) or "?", config.skill_pre, tostring(btn),
+                        config.skill_hold, config.skill_post))
+                    _G.SAO_SKILL_TRY = { id = skill_tries, n = n, btn = btn, t = os.clock() }   -- the HUD logs the game's reaction
+                end
                 event("skill", tostring(n) .. " (" .. kind .. ") -> shift + " .. tostring(btn))
-                press(btn)
-                press("LT")   -- keep the shift down with the skill button, even if the trigger is let go right away
-                              -- (otherwise the game sees the bare button = a normal attack)
-            elseif grip_ready then
-                -- Crush Attack: grip held until the buzz, then a swing = heavy button held for the charge, then released
-                if config.inject_input then holds[config.buttons.heavy] = os.clock() + config.crush_charge end
-                event("crush", "swing with the grip held")
-                haptic("right", 0.15, 0.9)
-                grip_since = os.clock() + 999          -- one charged attack per grip hold
-                grip_ready = false
-            elseif grip_held and last_speed >= (config.strong_speed or 4.5) then
-                event("heavy", string.format("grip + fast swing %.1f m/s", last_speed))
+            elseif grip_held then
+                -- grip + swing = ALWAYS a strong attack (heavy button tap)
+                event("heavy", string.format("grip + swing %.1f m/s", last_speed))
                 press(config.buttons.heavy)
+            elseif shift_on then
+                -- trigger + swing = ALWAYS a posture-break attack (heavy button held = the charged / crush input)
+                if config.inject_input then holds[config.buttons.heavy] = os.clock() + config.crush_charge end
+                event("crush", string.format("trigger + swing %.1f m/s: heavy held %.2f s", last_speed, config.crush_charge))
+                haptic("right", 0.15, 0.9)
             else
                 press(config.buttons.light)
             end
@@ -771,23 +795,41 @@ local function xinput_inner(state)
         _G.SAO_SKILL = { active = false, t = now }
         _G.SAO_CONSUME = { active = false, t = now }
         x_prev, lt_prev, con_active, con_sel = false, false, false, nil
+        skill_seq, skill_mode = nil, false
         return
     end
     local rb = _G["XINPUT_GAMEPAD_RIGHT_SHOULDER"]
     trig_r = pad.bRightTrigger > 100                    -- sword-hand trigger held = skill mode (game's shift)
     local lt_now = pad.bLeftTrigger > 100               -- left trigger: consumables selector
     pad.bLeftTrigger = 0                                -- never reaches the game directly
-    local shift = trig_r
     shift_on = trig_r
     grip_r = (rb ~= nil) and ((pad.wButtons & rb) ~= 0)
     grip_held = grip_r
+    local was_mode = skill_mode
+    skill_mode = trig_r and grip_r                      -- grip AND trigger = sword skills
+    if skill_mode ~= was_mode then debug_log(skill_mode and "skill mode ON (grip + trigger)" or "skill mode off") end
+    local shift = skill_mode
+    local seq = seq_running(now)
+    if not seq and skill_seq ~= nil then
+        log_line(string.format("[sao_motion] skill try #%d: sequence done (%.2f s)", skill_seq.id, now - skill_seq.t0))
+        skill_seq = nil
+    end
     if config.block_attack_buttons then
         if rb then pad.wButtons = pad.wButtons & ~rb end
         pad.bRightTrigger = 0
     end
 
     -- X / B: physical B = game X; physical X tap = game B (items), hold = interact
-    if config.swap_x_b and not shift then
+    if seq then
+        -- skill sequence running: the physical face buttons, shoulders and the left stick click cannot mix in
+        -- (guard on LB, dodge on B->X, jump on A ...): the game gets exactly our shift + skill button
+        for _, nm in ipairs({ "A", "B", "X", "Y", "LB", "RB", "L3", "R3", "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT" }) do
+            local bit = _G[BUTTONS[nm]]
+            if bit then pad.wButtons = pad.wButtons & ~bit end
+        end
+        pad.bRightTrigger = 0
+        x_prev = false
+    elseif config.swap_x_b and not shift then
         local bx, bb = _G["XINPUT_GAMEPAD_X"], _G["XINPUT_GAMEPAD_B"]
         if bx and bb then
             local was_x, was_b = (pad.wButtons & bx) ~= 0, (pad.wButtons & bb) ~= 0
@@ -823,6 +865,7 @@ local function xinput_inner(state)
     end
 
     -- swing direction: tilt the left stick that way for the attack (only if the stick is idle)
+    if seq then dir_frames = 0 end
     if config.direction_stick and dir_frames > 0 then
         dir_frames = dir_frames - 1
         if math.abs(pad.sThumbLX) < 8000 and math.abs(pad.sThumbLY) < 8000 then
@@ -831,15 +874,9 @@ local function xinput_inner(state)
         end
     end
 
-    -- charged attack readiness: right grip held crush_hold seconds (buzz), then a swing
-    if grip_held and not shift then grip_since = grip_since or now else grip_since = nil end
-    local was_ready = grip_ready
-    grip_ready = grip_since ~= nil and (now - grip_since) >= config.crush_hold
-    if grip_ready and not was_ready then event("crush", "ready: swing now"); haptic("right", 0.1, 0.5) end
-
     -- right stick twice = map (single clicks still reach the game: lock-on)
     local r3 = _G["XINPUT_GAMEPAD_RIGHT_THUMB"]
-    if r3 then
+    if r3 and not seq then
         local r3_now = (pad.wButtons & r3) ~= 0
         if r3_now and not r3_prev then
             if (now - last_r3) < config.map_double then
@@ -853,14 +890,14 @@ local function xinput_inner(state)
         r3_prev = r3_now
     end
 
-    -- skill mode: the right trigger holds the game's shift (left trigger) for us
-    if trig_r then apply("LT") end
-    _G.SAO_SKILL = { active = trig_r, sel = (now < skill_sel_until) and skill_sel or nil, t = now }
+    -- skill mode (grip + trigger): we hold the game's shift (left trigger). A trigger alone never shifts.
+    if shift then apply("LT") end
+    _G.SAO_SKILL = { active = shift, sel = (now < skill_sel_until) and skill_sel or nil, t = now }
 
     -- Consumables: hold the LEFT TRIGGER, move the LEFT HAND left / up / right = item 1 / 2 / 3, down = crystal,
     -- let go = use it. Quick tap without moving = crystal. Hand kept in one direction ~2 s = change that item.
     -- The left stick is never touched: you keep walking.
-    if config.consume_button and not trig_r then
+    if config.consume_button and not shift and not seq then
         local slot_btn = { config.buttons.slot_left, config.buttons.slot_mid, config.buttons.slot_right, config.buttons.item }
         if lt_now and not lt_prev then
             con_since, con_sel, con_assigned, con_dwell = now, nil, false, now
@@ -912,9 +949,15 @@ local function xinput_inner(state)
     for name, until_t in pairs(holds) do
         if now < until_t then apply(name) else holds[name] = nil end
     end
+    -- the skill sequence is applied last (and owns the pad while it runs): LT alone, LT + button, LT alone
+    if seq then
+        local e = now - skill_seq.t0
+        apply("LT")                                                -- shift for the whole sequence
+        if e >= config.skill_pre and e < config.skill_pre + config.skill_hold then apply(skill_seq.btn) end
+    end
 
     -- auto sprint: stick fully pushed for a moment = one sprint press
-    if config.auto_sprint and config.buttons.sprint then
+    if config.auto_sprint and config.buttons.sprint and not seq then
         local x, y = pad.sThumbLX / 32767.0, pad.sThumbLY / 32767.0
         if math.sqrt(x * x + y * y) > config.sprint_stick then
             sprint_since = sprint_since or now
@@ -947,10 +990,10 @@ end
 local function draw_ui()
     imgui.text("SAO motion controls (Quest 3)")
     if imgui.collapsing_header("How to play (controls)") then
-        imgui.text("Swing the sword = normal attack.  RIGHT GRIP + swing at once = strong attack.")
-        imgui.text("Hold the RIGHT GRIP until it buzzes, then swing = charged attack. Grip alone does nothing.")
-        imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER (three circles appear on the right), then swing:")
-        imgui.text("  up or down = skill 1,  sideways = skill 2,  stab forward = skill 3.")
+        imgui.text("Swing the sword = normal attack.   RIGHT GRIP + swing = strong attack.")
+        imgui.text("RIGHT TRIGGER + swing = posture-break attack (heavy button held).  Grip / trigger alone do nothing.")
+        imgui.text("SWORD SKILLS: hold the RIGHT GRIP AND the RIGHT TRIGGER (three circles appear), then swing:")
+        imgui.text("  down = skill 1,  up = skill 2,  sideways (either way) = skill 3.")
         imgui.text("CONSUMABLES: hold the LEFT TRIGGER (four circles appear in the middle), move the LEFT HAND")
         imgui.text("  left / up / right = item 1 / 2 / 3, down = recovery crystal; let go = use it.")
         imgui.text("  Quick tap = crystal.  Keep the hand there ~2 s (circle turns green) = change that item.")
@@ -987,7 +1030,10 @@ local function draw_ui()
     toggle("Log gestures", "debug_log")
     slider("Swing speed needed (m/s)", "swing_speed", 0.8, 9.0)
     slider("Strong attack: grip + swing at least this fast (m/s)", "strong_speed", 2.0, 14.0)
-    slider("Skill swing speed needed (m/s)", "skill_speed", 0.8, 9.0)
+    slider("Skill swing speed needed (m/s, grip + trigger)", "skill_speed", 0.8, 9.0)
+    slider("Posture-break attack: heavy button held (s)", "crush_charge", 0.2, 2.0)
+    slider("Skill: shift alone before the button (s)", "skill_pre", 0.0, 0.4)
+    slider("Skill: button held (s)", "skill_hold", 0.05, 0.6)
     slider("Swing cooldown (s)", "swing_cooldown", 0.1, 1.0)
     slider("Consumables: hand movement to pick (m)", "consume_move", 0.03, 0.20)
     slider("Consumables: seconds in one direction to change the item", "consume_assign", 0.6, 4.0)

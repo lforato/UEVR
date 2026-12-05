@@ -636,6 +636,7 @@ local function rebuild_skill_slots()
         local buttons = {}
         for i = 1, #order do buttons[i] = SLOT_BUTTON[order[i]] end
         _G.SAO_SKILLMAP = buttons
+        _G.SAO_SKILLSLOTS = order
         log_line("[sao_hud] skill slots in use: " .. table.concat(order, ", ") .. "  (buttons " .. table.concat(buttons, ", ")
             .. ")  equipped check: " .. table.concat(report, " "))
     end
@@ -731,8 +732,111 @@ local function set_icon(icon, tex, angle, dx, dy, scale, key)
     guide_call(icon, "SetRenderOpacity", 1.0)
 end
 
--- skill circles: each marker sits centred on its skill circle (the KeyAssign glyph is moved onto the
--- SkillIcon's centre); up/down = two arrows back to back, left/right = the same sideways, stab = a dot
+-- ---- reflection helpers (diagnostics; property lists cached per class) ----
+local class_props = {}
+local function widget_prop_names(o)
+    local ok, cls = pcall(function() return o:get_class() end)
+    if not ok or cls == nil then return {} end
+    local key = cls:get_address()
+    if class_props[key] then return class_props[key] end
+    local names = {}
+    pcall(function()
+        local c, depth = cls, 0
+        while c ~= nil and depth < 3 do
+            local cname = c:get_fname():to_string()
+            if cname == "UserWidget" or cname == "Widget" then break end
+            local f = c:get_child_properties()
+            while f ~= nil do
+                local fc = f:get_class()
+                if fc ~= nil and fc:get_fname():to_string() == "ObjectProperty" then names[#names + 1] = f:get_fname():to_string() end
+                f = f:get_next()
+            end
+            c = c:get_super_struct(); depth = depth + 1
+        end
+    end)
+    class_props[key] = names
+    return names
+end
+local function widget_children(o)
+    local out = {}
+    for _, n in ipairs(widget_prop_names(o)) do
+        local c = child(o, n)
+        if c then out[#out + 1] = { n, c } end
+    end
+    return out
+end
+local function widget_state(o)
+    local parts = {}
+    for _, nc in ipairs(widget_children(o)) do
+        local n, c = nc[1], nc[2]
+        local s = n
+        local okv, v = pcall(function() return c:GetVisibility() end)
+        if okv and v ~= nil then s = s .. " vis=" .. tostring(v) end
+        local okp, p = pcall(function() return c.Percent end)
+        if okp and type(p) == "number" then s = s .. string.format(" pct=%.2f", p) end
+        local oko, op = pcall(function() return c.RenderOpacity end)
+        if oko and type(op) == "number" then s = s .. string.format(" op=%.2f", op) end
+        parts[#parts + 1] = s
+    end
+    return parts
+end
+
+-- did the game react to a skill try? snapshot the skill circle's parts at the swing and 0.7 s later
+local try_seen, try_before, try_at, try_info = 0, nil, nil, nil
+local function skill_feedback()
+    local tr = rawget(_G, "SAO_SKILL_TRY")
+    if type(tr) == "table" and tr.id ~= try_seen then
+        try_seen = tr.id
+        local nm = skill_order[tr.n]
+        local o = nm and W.sk[nm] or nil
+        if o and valid(o) then
+            try_before = widget_state(o); try_at = os.clock()
+            try_info = { id = tr.id, n = tr.n, nm = nm, btn = tr.btn, o = o }
+            log_once("skillparts_" .. nm, "[sao_hud] SkillIcon_" .. nm .. " parts: " .. table.concat(try_before, "; "))
+        else
+            log_line(string.format("[sao_hud] skill try #%d: skill %d has no known circle (slots %s)", tr.id, tr.n, table.concat(skill_order, ",")))
+        end
+    end
+    if try_at and (os.clock() - try_at) >= 0.7 then
+        local info = try_info
+        try_at = nil
+        if valid(info.o) then
+            local after = widget_state(info.o)
+            local diffs = {}
+            for i = 1, math.max(#after, #try_before) do
+                if after[i] ~= try_before[i] then diffs[#diffs + 1] = tostring(try_before[i]) .. " -> " .. tostring(after[i]) end
+            end
+            log_line(string.format("[sao_hud] skill try #%d (skill %d = %s, button %s): game reaction %s", info.id, info.n, info.nm,
+                tostring(info.btn), #diffs > 0 and ("CHANGED: " .. table.concat(diffs, "; "))
+                or "NONE on the skill circle (no cooldown shown: input ignored, no mana, or cooldown not on this widget)"))
+        end
+    end
+end
+
+-- absolute (screen) centre of a widget from its cached geometry; scale = absolute px per local unit
+local slate_lib = nil
+local function abs_center(o)
+    if not valid(o) then return nil end
+    local ok, x, y, sc = pcall(function()
+        if slate_lib == nil or not valid(slate_lib) then
+            slate_lib = uevr.api:find_uobject("SlateBlueprintLibrary /Script/UMG.Default__SlateBlueprintLibrary")
+        end
+        local g = o:GetCachedGeometry()
+        local ls = slate_lib:GetLocalSize(g)
+        local as = slate_lib:GetAbsoluteSize(g)
+        local p = slate_lib:LocalToAbsolute(g, make_vec2(ls.X * 0.5, ls.Y * 0.5))
+        return p.X, p.Y, (ls.X > 0) and (as.X / ls.X) or 1.0
+    end)
+    if ok and type(x) == "number" and type(y) == "number" and type(sc) == "number" and sc > 0 then return x, y, sc end
+    log_once("abs_err", "[sao_hud] absolute widget position not readable: " .. tostring(x))
+    return nil
+end
+
+-- skill circles: each marker sits centred on its skill circle. The glyph (KeyAssign, in another grid) is
+-- moved by MEASURING both on screen (cached geometry) and correcting its render translation step by step,
+-- so it does not depend on how the two grids are laid out. Markers: big, bright yellow, glyph extras hidden.
+local glyph_t, row_log = {}, 0
+local MARKER_TINT = { 1.0, 0.85, 0.1 }
 local function skill_markers(row_dx)
     local c = config.skill_arrows
     if not c.enabled then return end
@@ -743,13 +847,36 @@ local function skill_markers(row_dx)
         local nm = skill_order[n]
         local key = nm and W.key[nm]
         if key then
-            local kb, sb = slot_box(key, "KeyAssign_" .. nm), slot_box(W.sk[nm], "SkillIcon_" .. nm)
-            local rd = row_dx and row_dx[n] or { 0.0, 0.0 }
-            local tx, ty = rd[1], rd[2]
-            if kb and sb then tx, ty = tx + sb.cx - kb.cx, ty + sb.cy - kb.cy end   -- glyph onto the circle centre
-            guide_call(key, "SetRenderTranslation", make_vec2(tx, ty))
-            local a1 = child(child(key, "ButtonIcon"), "Icon")
-            local a2 = child(child(key, "ButtonIconBack"), "Icon")
+            local gt = glyph_t[nm] or { 0.0, 0.0 }
+            local sx, sy = abs_center(W.sk[nm])
+            local kx, ky, ksc = abs_center(key)
+            if sx and kx then
+                local ex, ey = (sx - kx) / ksc, (sy - ky) / ksc
+                if math.abs(ex) > 1.0 or math.abs(ey) > 1.0 then
+                    gt = { math.max(-800, math.min(800, gt[1] + ex)), math.max(-800, math.min(800, gt[2] + ey)) }
+                end
+                if row_log > 0 then
+                    log_line(string.format("[sao_hud] skill %d (%s): circle at %.0f,%.0f px, glyph at %.0f,%.0f px (off by %.1f,%.1f) -> glyph shift %.1f,%.1f",
+                        n, nm, sx, sy, kx, ky, ex, ey, gt[1], gt[2]))
+                end
+            end
+            glyph_t[nm] = gt
+            guide_call(key, "SetRenderTranslation", make_vec2(gt[1], gt[2]))
+            guide_call(key, "SetVisibility", 4)
+            local bi, bb = child(key, "ButtonIcon"), child(key, "ButtonIconBack")
+            guide_call(bi, "SetVisibility", 4); guide_call(bi, "SetRenderOpacity", 1.0)
+            local a1 = child(bi, "Icon")
+            local a2 = child(bb, "Icon")
+            -- everything else in the glyph (rings, lit backgrounds, labels) is hidden: only the marker shows
+            for _, nc in ipairs(widget_children(key)) do
+                if nc[1] ~= "ButtonIcon" and nc[1] ~= "ButtonIconBack" then guide_call(nc[2], "SetRenderOpacity", 0.0) end
+            end
+            for _, nc in ipairs(widget_children(bi)) do
+                if nc[1] ~= "Icon" then guide_call(nc[2], "SetRenderOpacity", 0.0) end
+            end
+            log_once("glyphparts_" .. nm, "[sao_hud] KeyAssign_" .. nm .. " parts: " .. table.concat(widget_state(key), "; ")
+                .. " | ButtonIcon parts: " .. table.concat(widget_state(bi or key), "; "))
+            s = c.scale * 1.6
             if a1 == nil and a2 == nil then log_once("noicon_" .. nm, "[sao_hud] skill " .. n .. " (" .. nm .. "): glyph Image not reachable through ButtonIcon.Icon") end
             -- trigger + swing DOWN = skill 1, UP = skill 2, HORIZONTAL = skill 3
             if n == 1 then
@@ -761,9 +888,14 @@ local function skill_markers(row_dx)
             else
                 set_icon(a1, arrow, 180 + b, -g, 0, s, "skill3_left")
                 set_icon(a2, arrow, 0 + b, g, 0, s, "skill3_right")
+                if bb then guide_call(bb, "SetVisibility", 4); guide_call(bb, "SetRenderOpacity", 1.0) end
+            end
+            for _, a in ipairs({ a1, n == 3 and a2 or nil }) do
+                guide_call(a, "SetColorAndOpacity", make_color(MARKER_TINT[1], MARKER_TINT[2], MARKER_TINT[3], 1.0))
             end
         end
     end
+    if row_log > 0 then row_log = row_log - 1 end
 end
 
 -- consumables: the four D-pad glyphs become four straight arrows in a clean cross between the circles,
@@ -880,7 +1012,7 @@ local function guides_tick(delta)
             set_translation(W.fguide, fb.dx, fb.dy, "skills")
         end
         if sk_on then
-            if sk_on ~= last.skill then log_line("[sao_hud] skills shown (right trigger)") end
+            if sk_on ~= last.skill then log_line("[sao_hud] skills shown (grip + trigger)"); row_log = 2 end
             local used = {}
             for _, nm in ipairs(skill_order) do used[nm] = true end
             -- the circles and their glyphs are GridSlots (all in cell 0,0) placed by their Nudge: read the nudges,
@@ -970,6 +1102,8 @@ local function tick(engine, delta)
     delta = delta or 0.0
     local okg, errg = pcall(guides_tick, delta)
     if not okg then log_error("guides_tick", errg) end
+    local okf, errf = pcall(skill_feedback)
+    if not okf then log_error("skill_feedback", errf) end
     local okw, errw = pcall(weapon_tick, delta)
     if not okw then log_error("weapon_tick", errw) end
     elapsed = elapsed + delta
@@ -1001,7 +1135,7 @@ end
 local function draw_ui()
     imgui.text("SAO Echoes of Aincrad - HUD layout")
     imgui.separator()
-    imgui.text("Sword-skill arrows (shown while the right trigger is held)")
+    imgui.text("Sword-skill arrows (shown while the right grip AND trigger are held)")
     local sa = config.skill_arrows
     local ch1, v1 = imgui.checkbox("Skill arrows##sa_en", sa.enabled); if ch1 then sa.enabled = v1; save_config() end
     local ch2, v2 = imgui.checkbox("Circles side by side##sa_row", sa.row); if ch2 then sa.row = v2; save_config() end
