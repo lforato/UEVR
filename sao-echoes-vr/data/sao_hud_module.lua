@@ -665,11 +665,49 @@ local function slot_box(o, nm)
     end
     pos_cache[addr] = false
     log_line("[sao_hud] box " .. nm .. ": canvas position NOT readable (" .. tostring(box) .. ")")
+    -- diagnostics for the next iteration: what kind of container holds this widget, and what can be read from it
+    pcall(function()
+        local s = o.Slot
+        local cls = "?"
+        pcall(function() cls = s:get_full_name() end)
+        local parts = { "slot=" .. tostring(cls) }
+        pcall(function() local d = o:GetDesiredSize(); parts[#parts + 1] = string.format("desired=%.1f,%.1f", d.X, d.Y) end)
+        pcall(function() local p = s.Padding; parts[#parts + 1] = string.format("padding=%.1f,%.1f,%.1f,%.1f", p.Left, p.Top, p.Right, p.Bottom) end)
+        pcall(function() parts[#parts + 1] = "halign=" .. tostring(s.HorizontalAlignment) .. " valign=" .. tostring(s.VerticalAlignment) end)
+        pcall(function() parts[#parts + 1] = string.format("row=%s col=%s rowspan=%s colspan=%s layer=%s", tostring(s.Row), tostring(s.Column), tostring(s.RowSpan), tostring(s.ColumnSpan), tostring(s.Layer)) end)
+        pcall(function() local n = s.Nudge; parts[#parts + 1] = string.format("nudge=%.1f,%.1f", n.X, n.Y) end)
+        pcall(function() local g = s.Parent; parts[#parts + 1] = "grid=" .. tostring(g:get_full_name()) end)
+        pcall(function() local p = s:GetPosition(); parts[#parts + 1] = string.format("pos=%.1f,%.1f", p.X, p.Y) end)
+        pcall(function() local p = s.LayoutData.Offsets; parts[#parts + 1] = string.format("layoutdata=%.1f,%.1f,%.1f,%.1f", p.Left, p.Top, p.Right, p.Bottom) end)
+        log_line("[sao_hud] box " .. nm .. " info: " .. table.concat(parts, " "))
+    end)
     return nil
 end
 local function circle_pos(o, nm)
     local b = slot_box(o, nm)
     return b and { x = b.cx, y = b.cy } or nil
+end
+
+-- GridSlot Nudge (offset from the cell centre) of a widget; remembers the game's own value
+local nudge_orig = {}
+local function orig_nudge(o)
+    if not valid(o) then return nil end
+    local addr = o:get_address()
+    if nudge_orig[addr] == nil then
+        local ok, x, y = pcall(function() local n = o.Slot.Nudge; return n.X, n.Y end)
+        nudge_orig[addr] = (ok and type(x) == "number" and type(y) == "number") and { x, y } or false
+    end
+    return nudge_orig[addr] or nil
+end
+local nudge_set = {}
+local function set_nudge(o, x, y)
+    if orig_nudge(o) == nil then return end
+    local addr = o:get_address()
+    local l = nudge_set[addr]
+    if l and l[1] == x and l[2] == y then return end        -- already there: do not invalidate the layout every frame
+    nudge_set[addr] = { x, y }
+    local ok, err = pcall(function() o.Slot:SetNudge(make_vec2(x, y)) end)
+    if not ok then log_once("nudge_err", "[sao_hud] SetNudge failed: " .. tostring(err)) end
 end
 
 local marker_check, marker_state = 0.0, {}
@@ -845,22 +883,27 @@ local function guides_tick(delta)
             if sk_on ~= last.skill then log_line("[sao_hud] skills shown (right trigger)") end
             local used = {}
             for _, nm in ipairs(skill_order) do used[nm] = true end
-            local pts, cx, cy, np = {}, 0.0, 0.0, 0
-            for n, nm in ipairs(skill_order) do
-                local p = config.skill_arrows.row and circle_pos(W.sk[nm], "SkillIcon_" .. nm) or nil
-                if p then pts[n] = p; cx = cx + p.x; cy = cy + p.y; np = np + 1 end
+            -- the circles and their glyphs are GridSlots (all in cell 0,0) placed by their Nudge: read the nudges,
+            -- put the used circles in one horizontal row around their average, glyph (marker) on the circle
+            local cx, cy, np = 0.0, 0.0, 0
+            if config.skill_arrows.row then
+                for n, nm in ipairs(skill_order) do
+                    local no = orig_nudge(W.sk[nm])
+                    if no then cx = cx + no[1]; cy = cy + no[2]; np = np + 1 end
+                end
             end
             local row_ok = np == #skill_order and np > 0
             if row_ok then cx, cy = cx / np, cy / np end
+            local gapv = math.max(config.skill_arrows.gap or 130, 160)
             local row_dx = {}
             for n, nm in ipairs(skill_order) do
-                local dx, dy = 0.0, 0.0
+                row_dx[n] = { 0.0, 0.0 }
                 if row_ok then
-                    dx = cx + (n - (np + 1) / 2) * config.skill_arrows.gap - pts[n].x
-                    dy = cy - pts[n].y
+                    local tx, ty = cx + (n - (np + 1) / 2) * gapv, cy
+                    set_nudge(W.sk[nm], tx, ty)
+                    set_nudge(W.key[nm], tx, ty)
                 end
-                row_dx[n] = { dx, dy }      -- the glyph / marker follows in skill_markers (centred on the circle)
-                guide_call(W.sk[nm], "SetRenderTranslation", make_vec2(dx, dy))
+                guide_call(W.sk[nm], "SetRenderTranslation", make_vec2(0.0, 0.0))
                 guide_call(W.sk[nm], "SetRenderOpacity", 1.0)
                 guide_call(W.key[nm], "SetRenderOpacity", 1.0)   -- the marker circle (the game fades it with shift)
                 local tint = (sk.sel == n) and { 0.2, 0.55, 1.0 } or { 1.0, 1.0, 1.0 }
