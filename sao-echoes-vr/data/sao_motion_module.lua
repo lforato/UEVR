@@ -37,7 +37,9 @@ local defaults = {
     swing_cooldown = 0.5,        -- UNUSED (kept for old configs): swings re-arm by speed (rearm_ratio) + rearm_gap
     rearm_ratio = 0.6,           -- a new attack is armed once the hand slows below this part of swing_speed (or reverses)
     rearm_gap = 0.1,             -- ... and at least this many seconds after the last attack
-    attack_press = 0.15,         -- seconds an attack button stays down (longer automatically when the game runs slow)
+    attack_press = 0.15,
+    eagerness = 1.2,             -- Attack eagerness: >1 = fires earlier (threshold / eagerness; acceleration onset too)
+    onset_accel = 30.0,          -- m/s^2: a hand already at 70% of the threshold and accelerating this hard fires now         -- seconds an attack button stays down (longer automatically when the game runs slow)
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
     direction_amount = 0.7,
@@ -290,9 +292,17 @@ local function swing_step(now, rp, hmd_r)
     S[#S + 1] = { t = now, x = rp.x, y = rp.y, z = rp.z }
     while #S > 4 do table.remove(S, 1) end
     if #S < 2 then return false end
-    -- speed: the faster of (last step) and (window of up to 3 steps / 60 ms): favour firing
+    -- speed: the faster of (last step) and (window of up to 3 steps / 60 ms): favour firing.
+    -- direction: the INSTANT velocity of the last step (onset direction), not the averaged arc.
     local cur = S[#S]
     local best, bvx, bvy, bvz = 0.0, 0.0, 0.0, 0.0
+    local p1 = S[#S - 1]
+    local idt = cur.t - p1.t
+    local ivx, ivy, ivz = 0.0, 0.0, 0.0
+    if idt >= 0.004 then ivx, ivy, ivz = (cur.x - p1.x) / idt, (cur.y - p1.y) / idt, (cur.z - p1.z) / idt end
+    local ispeed = math.sqrt(ivx * ivx + ivy * ivy + ivz * ivz)
+    local accel = (swing.prev_ispeed ~= nil and idt >= 0.004) and (ispeed - swing.prev_ispeed) / idt or 0.0
+    swing.prev_ispeed = ispeed
     for i = #S - 1, 1, -1 do
         local p = S[i]
         local dt = cur.t - p.t
@@ -304,12 +314,17 @@ local function swing_step(now, rp, hmd_r)
         end
     end
     last_speed = best
-    local thr = config.swing_speed
+    local eager = math.max(0.5, math.min(2.0, config.eagerness or 1.2))
+    local thr = config.swing_speed / eager
+    swing.accel = accel
     if not swing.armed and (now - swing.fire_t) >= (config.rearm_gap or 0.1) then
         local reversed = (bvx * swing.dvx + bvy * swing.dvy + bvz * swing.dvz) < 0.0
         if best < thr * (config.rearm_ratio or 0.6) or reversed then swing.armed = true end
     end
-    if not (swing.armed and best > thr) then return false end
+    local onset = best >= thr or (best >= 0.7 * thr and accel >= (config.onset_accel or 30.0) / eager)
+    if not (swing.armed and onset) then return false end
+    if con_active then return false end                      -- consumables selector open: the hand is choosing
+    if ispeed > 0.3 then bvx, bvy, bvz = ivx, ivy, ivz end   -- onset direction
     swing.armed, swing.fire_t = false, now
     swing.dvx, swing.dvy, swing.dvz = bvx, bvy, bvz
     local a = { vx = bvx, vy = bvy, vz = bvz, hmd_r = hmd_r, speed = best, grip = grip_held, trig = shift_on, t_cross = now }
@@ -569,11 +584,12 @@ local function rot_yaw(v)              -- FRotator binding: Yaw (alias of y)
     if finite(y) then return y end
     return nil
 end
+local probe_cache, probe_count = {}, 0      -- mesh address -> { name = socket or false, t }
 local function head_name(mesh)
     local addr = mesh:get_address()
-    if head_probe.mesh_addr == addr and (head_probe.name ~= nil or (os.clock() - head_probe.retry_t) < 5.0) then
-        return head_probe.name
-    end
+    local pc_ = probe_cache[addr]
+    if pc_ ~= nil and (pc_.name or (os.clock() - pc_.t) < 5.0) then return pc_.name or nil end
+    if probe_count > 64 then probe_cache, probe_count = {}, 0 end
     head_probe.mesh_addr, head_probe.retry_t, head_probe.name = addr, os.clock(), nil
     local found, report = nil, {}
     for _, n in ipairs(HEAD_NAMES) do
@@ -591,6 +607,8 @@ local function head_name(mesh)
         if m ~= nil then asset = m:get_full_name() end
     end)
     head_probe.name = found
+    if probe_cache[addr] == nil then probe_count = probe_count + 1 end
+    probe_cache[addr] = { name = found or false, t = os.clock() }
     cam_log("probe", 2.0, string.format("head probe on %s: existing [%s] -> using %s", asset,
         #report > 0 and table.concat(report, ", ") or "none of " .. #HEAD_NAMES .. " names",
         found or "actor location + 70 cm"))
@@ -619,6 +637,86 @@ end
 local pin = { x = 0.0, y = 0.0, z = 0.0, t = -10.0, cutscene = false, frozen_yaw = nil, ok_t = -10.0, errors = 0, off = false,
               logged = false, src = "?", have = false, cand = nil, trace = 0, was_cut = false, yaw_logged = nil,
               out_x = 0.0, out_y = 0.0, out_z = 0.0, out_yaw = 0.0, in_yaw = 0.0 }
+-- In cutscenes the hero on screen is often a COPY placed by the level sequence while the local pawn is
+-- hidden / parked elsewhere (the view ended up behind the hero). Every 1.5 s during a cutscene (never per
+-- tick, guarded by a breaker) look for the hero that is actually shown: objects of the pawn's class plus
+-- characters wearing the same skeletal mesh asset; prefer a visible one that is not the local pawn when the
+-- pawn itself is hidden. The view then sits at THAT hero's eyes and looks the way it looks.
+local hero = { obj = nil, addr = nil, next_t = 0.0, logged_cut = false, name = "pawn" }
+local function actor_visible(a)
+    local vis = true
+    pcall(function() if a.bHidden == true then vis = false end end)
+    pcall(function()
+        local m = a.Mesh
+        if m ~= nil then
+            local v = m:call("IsVisible")
+            if v == false then vis = false end
+            if m.bHiddenInGame == true then vis = false end
+        end
+    end)
+    return vis
+end
+local function mesh_asset(a)
+    local n = nil
+    pcall(function() local m = a.Mesh; local s = m.SkeletalMeshAsset or m.SkeletalMesh; if s then n = s:get_full_name() end end)
+    return n
+end
+local function find_shown_hero(pawn)
+    local camx, camy, camz = nil, nil, nil
+    pcall(function() local pc = uevr.api:get_player_controller(0); camx, camy, camz = vec3(pc.PlayerCameraManager:GetCameraLocation()) end)
+    local pawn_addr = pawn:get_address()
+    local asset = mesh_asset(pawn)
+    local seen, cands = {}, {}
+    local function consider(o)
+        if o == nil or #cands >= 40 then return end
+        local okA, a = pcall(function() return o:get_address() end)
+        if not okA or seen[a] then return end
+        seen[a] = true
+        if not UEVR_UObjectHook.exists(o) then return end
+        local full = "?"
+        pcall(function() full = o:get_full_name() end)
+        if full:find("Default__", 1, true) then return end
+        local x, y, z = vec3(o:call("K2_GetActorLocation"))
+        if x == nil then return end
+        local yaw = rot_yaw(o:call("K2_GetActorRotation")) or 0.0
+        local d = camx and math.sqrt((x - camx) ^ 2 + (y - camy) ^ 2 + (z - camz) ^ 2) or -1
+        cands[#cands + 1] = { o = o, addr = a, full = full, x = x, y = y, z = z, yaw = yaw, vis = actor_visible(o), dist = d, is_pawn = (a == pawn_addr) }
+    end
+    consider(pawn)
+    pcall(function()
+        for _, o in ipairs(pawn:get_class():get_objects_matching(false) or {}) do consider(o) end
+    end)
+    if asset ~= nil then
+        pcall(function()
+            local ccls = uevr.api:find_uobject("Class /Script/Engine.Character")
+            local n = 0
+            for _, o in ipairs(ccls and ccls:get_objects_matching(false) or {}) do
+                n = n + 1
+                if n > 300 then break end
+                if mesh_asset(o) == asset then consider(o) end
+            end
+        end)
+    end
+    local pawn_c, best = nil, nil
+    for _, c in ipairs(cands) do
+        if c.is_pawn then pawn_c = c
+        elseif c.vis and (best == nil or (c.dist >= 0 and (best.dist < 0 or c.dist < best.dist))) then best = c end
+    end
+    local pick = pawn_c
+    if best ~= nil and (pawn_c == nil or not pawn_c.vis) then pick = best end
+    if not hero.logged_cut then
+        hero.logged_cut = true
+        local parts = {}
+        for _, c in ipairs(cands) do
+            parts[#parts + 1] = string.format("%s%s at %.0f %.0f %.0f yaw %.0f visible %s cam dist %.0f", c.is_pawn and "[PAWN] " or "",
+                c.full:match("[^%.]+$") or c.full, c.x, c.y, c.z, c.yaw, tostring(c.vis), c.dist)
+        end
+        cam_log("hero_cands", 0.0, string.format("cutscene hero candidates (%d): %s -> following %s", #cands, table.concat(parts, " | "),
+            pick and (pick.is_pawn and "the pawn" or pick.full) or "nothing"))
+    end
+    return pick
+end
+
 local PIN_JUMP = 300.0       -- cm in one tick: more than that is treated as a bad read (held) ...
 local PIN_SETTLE = 0.5       -- ... unless the new place stays put this long (a real teleport / level change)
 -- Game thread (pre engine tick): read the head and cache it as plain numbers. The stereo callback below
@@ -638,12 +736,41 @@ local function pin_sample()
 
     local x, y, z, src = nil, nil, nil, nil
     local pawn = uevr.api:get_local_pawn(0)
-    if pawn ~= nil and UEVR_UObjectHook.exists(pawn) then x, y, z, src = read_head(pawn) end
+    if pawn ~= nil and not UEVR_UObjectHook.exists(pawn) then pawn = nil end
+    -- cutscene: which hero is shown? (search at the start and every 1.5 s, never per tick)
+    if not pin.cutscene then
+        if hero.addr ~= nil then cam_log("hero_back", 0.5, "cutscene over: following the pawn again") end
+        hero.obj, hero.addr, hero.logged_cut, hero.name, hero.yaw = nil, nil, false, "pawn", nil
+    elseif pawn ~= nil and now >= hero.next_t and not (breaker.hero_find and breaker.hero_find.off) then
+        hero.next_t = now + 1.5
+        local pick = guarded("hero_find", find_shown_hero, pawn)
+        if pick ~= nil then
+            local new_addr = (not pick.is_pawn) and pick.addr or nil
+            if new_addr ~= hero.addr then
+                cam_log("hero_sw", 0.5, new_addr and ("cutscene: following the SHOWN hero " .. pick.full) or "cutscene: following the pawn (it is the one shown)")
+            end
+            hero.obj, hero.addr, hero.name = (not pick.is_pawn) and pick.o or nil, new_addr, pick.is_pawn and "pawn" or (pick.full:match("[^%.]+$") or "hero copy")
+        end
+    end
+    local target = pawn
+    if hero.obj ~= nil then
+        if UEVR_UObjectHook.exists(hero.obj) then target = hero.obj
+        else hero.obj, hero.addr, hero.next_t = nil, nil, 0.0 end   -- gone: search again next tick
+    end
+    hero.yaw = nil
+    if target ~= nil then
+        x, y, z, src = read_head(target)
+        if pin.cutscene then
+            local okY, yw = pcall(function() return rot_yaw(target:call("K2_GetActorRotation")) end)
+            if okY and yw ~= nil then hero.yaw = yw end
+        end
+        if target ~= pawn and src ~= nil then src = hero.name .. ": " .. src end
+    end
     -- In a cutscene the hero plays animations (kneeling, falling, leaning) and the head bone swings with them:
     -- following it makes the view lurch. Keep the standing eye position instead: capsule location + the
     -- eye offset measured during normal play. The view still stays on the hero (and follows root motion).
     if x ~= nil then
-        local okA, ax, ay, az = pcall(function() return vec3(pawn:call("K2_GetActorLocation")) end)
+        local okA, ax, ay, az = pcall(function() return vec3(target:call("K2_GetActorLocation")) end)
         if okA and ax ~= nil and (math.abs(ax) + math.abs(ay)) > 1.0 then
             if not pin.cutscene then
                 pin.eye = { x = x - ax, y = y - ay, z = z - az }
@@ -684,6 +811,20 @@ local function pin_sample()
             end
         end
     end
+    -- cutscene view yaw: the shown hero's facing, followed at most 90 deg/s (the world never spins)
+    if pin.cutscene and hero.yaw ~= nil then
+        local dt = math.min(0.1, math.max(0.0, now - (pin.yaw_t or now)))
+        if pin.view_yaw == nil then
+            pin.view_yaw = pin.out_yaw
+            cam_log("view_yaw", 1.0, string.format("cutscene: view turns toward the hero's facing %.0f deg (from %.0f, max 90 deg/s)", hero.yaw, pin.out_yaw))
+        end
+        local d = (hero.yaw - pin.view_yaw + 540.0) % 360.0 - 180.0
+        local step = 90.0 * dt
+        pin.view_yaw = pin.view_yaw + math.max(-step, math.min(step, d))
+    elseif not pin.cutscene then
+        pin.view_yaw = nil
+    end
+    pin.yaw_t = now
     -- the held value stays usable: always during a cutscene, otherwise up to 2 s (then the game camera)
     if pin.have and (x ~= nil or pin.cutscene) then pin.t = now end
     if x == nil then cam_log("pin_unread", 2.0, "pin head unreadable (" .. (pawn == nil and "no pawn" or "no mesh/actor location") .. "), holding last good") end
@@ -703,7 +844,8 @@ local function pin_apply(position, rotation)
     pin.in_yaw = yaw
     if pin.cutscene then
         pin.frozen_yaw = pin.frozen_yaw or yaw
-        yaw = pin.frozen_yaw
+        yaw = pin.view_yaw or pin.frozen_yaw         -- the shown hero's facing (rate limited), else held
+        if not finite(yaw) then return false end
     else
         pin.frozen_yaw = nil
     end
@@ -1114,6 +1256,7 @@ local function draw_ui()
     toggle("Haptics", "haptics")
     toggle("Log gestures", "debug_log")
     slider("Swing speed needed for EVERY attack and skill (m/s)", "swing_speed", 0.8, 9.0)
+    slider("Attack eagerness (higher = fires earlier; 1 = exactly at the speed above)", "eagerness", 0.6, 2.0)
     slider("Skill sectors: degrees around straight down (1) / up (2); the rest = sideways (3)", "skill_sector", 20.0, 80.0)
     slider("Posture-break attack: heavy button held (s)", "crush_charge", 0.2, 2.0)
     slider("Skill: shift alone before the button (s)", "skill_pre", 0.0, 0.4)
@@ -1124,8 +1267,8 @@ local function draw_ui()
     slider("Consumables: seconds in one direction to change the item", "consume_assign", 0.6, 4.0)
     imgui.separator()
     if imgui.collapsing_header("Attacks debug") then
-        imgui.text(string.format("Right hand speed now %.2f m/s (threshold %.1f, armed %s)   attacks %d",
-            last_speed, config.swing_speed, tostring(swing.armed), counters.swing or 0))
+        imgui.text(string.format("Right hand speed now %.2f m/s, accel %.0f m/s2 (fires at %.1f, eagerness %.1f, armed %s)   attacks %d",
+            last_speed, swing.accel or 0, config.swing_speed / math.max(0.5, config.eagerness or 1.2), config.eagerness or 1.2, tostring(swing.armed), counters.swing or 0))
         imgui.text(string.format("Modifiers: grip %s  trigger %s  -> %s", grip_held and "HELD" or "-", shift_on and "HELD" or "-",
             (grip_held and shift_on) and "skill" or grip_held and "strong" or shift_on and "posture break" or "normal"))
         imgui.text(string.format("Last attack: %s at %.1f m/s (grip %s, trigger %s)%s", atk_dbg.decision, atk_dbg.speed,
