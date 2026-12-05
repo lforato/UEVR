@@ -78,12 +78,12 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
         <!-- menu -->
         <circle class="part" cx="222" cy="226" r="8"/>
         <!-- labels -->
-        <path class="lead" d="M170 37 L60 37"/><text x="6" y="30" class="acc">Trigger</text><text x="6" y="46">Hold = items menu</text>
+        <path class="lead" d="M170 37 L60 37"/><text x="6" y="30" class="acc">Trigger</text><text x="6" y="46">Hold + move hand = items</text>
         <path class="lead" d="M96 180 L56 180"/><text x="6" y="172" class="hold">Grip</text><text x="6" y="188">Guard</text>
-        <path class="lead" d="M175 150 L60 112"/><text x="6" y="100" class="acc">Stick</text><text x="6" y="116">Move (flick picks</text>
-        <text x="6" y="132" class="m">an item with trigger held)</text>
+        <path class="lead" d="M175 150 L60 112"/><text x="6" y="100" class="acc">Stick</text><text x="6" y="116">Move (always, also</text>
+        <text x="6" y="132" class="m">while picking an item)</text>
         <path class="lead" d="M300 112 L340 100"/><text x="342" y="96" class="acc">Y</text><text x="342" y="112" class="m">Team / partner</text>
-        <path class="lead" d="M297 170 L340 170"/><text x="342" y="166" class="acc">X</text><text x="342" y="182" class="m">Tap: items. Hold: doors</text>
+        <path class="lead" d="M297 170 L340 170"/><text x="342" y="166" class="acc">X</text><text x="342" y="182" class="m">Tap: items. Hold: doors, talk, checkpoints</text>
         <path class="lead" d="M230 232 L340 260"/><text x="342" y="256" class="acc">Menu</text><text x="342" y="272" class="m">Pause menu</text>
       </svg>
     </div>
@@ -99,10 +99,10 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
         <circle class="part" cx="155" cy="168" r="13"/><text x="155" y="173" text-anchor="middle" class="m">A</text>
         <circle class="part" cx="218" cy="236" r="8"/>
         <path class="lead" d="M270 37 L380 37"/><text x="384" y="30" class="acc">Trigger</text><text x="384" y="46" class="m">Hold + swing = skills</text>
-        <path class="lead" d="M344 180 L390 180"/><text x="394" y="172" class="hold">Grip</text><text x="394" y="188">Hold = Crush attack</text>
+        <path class="lead" d="M344 180 L390 180"/><text x="394" y="172" class="hold">Grip</text><text x="394" y="188">+ swing = strong; hold to buzz = charge</text>
         <path class="lead" d="M262 170 L300 270"/><text x="262" y="292" class="acc">Stick</text><text x="262" y="308">Camera</text>
         <text x="320" y="292" class="m">Click: lock-on, twice:</text><text x="320" y="308" class="m">open the map (only way)</text>
-        <path class="lead" d="M168 112 L90 96"/><text x="6" y="88" class="acc">B</text><text x="6" y="104">Quick skip (spare)</text>
+        <path class="lead" d="M168 112 L90 96"/><text x="6" y="88" class="acc">B</text><text x="6" y="104">Dodge / quick skip</text>
         <path class="lead" d="M143 168 L90 150"/><text x="6" y="142" class="acc">A</text><text x="6" y="158">Jump / confirm</text>
         <path class="lead" d="M210 240 L110 270"/><text x="6" y="276" class="m">Oculus: UEVR / system</text>
       </svg>
@@ -172,20 +172,20 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
         <circle cx="210" cy="204" r="7" fill="var(--accent)"/><text x="232" y="209" class="acc">Skill 3: stab forward  (a dot)</text>
         <rect class="onh" x="36" y="170" width="46" height="14" rx="7"/><text x="92" y="182" class="hold">trigger held</text>
       </svg>
-      <p class="note">Hold the <b>right trigger</b> and swing. The three skills show side by side at the bottom right, only while the trigger is held: an up/down arrow, a left/right arrow and a dot. The one you use lights up blue. Skill 1 is a swing up or down, skill 2 a swing to the side, skill 3 a stab straight ahead. Only the trigger is held, never the grip. Assign the skills in the game&#39;s main menu.</p>
+      <p class="note">Hold the <b>right trigger</b> and swing. The three skills you have equipped show as three circles in one row on the right, only while the trigger is held: an up/down arrow, a left/right arrow and a dot. The other skill slots stay hidden. The one you use lights up blue. Skill 1 is a swing up or down, skill 2 a swing to the side, skill 3 a stab straight ahead. Only the trigger is held, never the grip. Assign the skills in the game&#39;s main menu.</p>
     </div>
 
     <div class="card">
-      <h3>Potions and crystals</h3><div class="tag">Hold the left trigger, flick the stick, let go</div>
-      <svg viewBox="0 0 440 240" role="img" aria-label="Hold the left trigger, flick the left stick left, up or right, release the trigger to use the item">
+      <h3>Potions and crystals</h3><div class="tag">Hold the left trigger, move your left hand, let go</div>
+      <svg viewBox="0 0 440 240" role="img" aria-label="Hold the left trigger, move the left hand left, up, right or down, release the trigger to use the item">
         <circle class="head" cx="220" cy="34" r="20"/><path class="head" d="M186 120 Q186 66 220 62 Q254 66 254 120 Z"/>
         <circle cx="110" cy="170" r="30" fill="var(--body)" stroke="var(--body-line)" stroke-width="2"/><text x="110" y="177" text-anchor="middle" class="m" style="font-size:22px">1</text>
         <circle cx="220" cy="170" r="30" fill="var(--accent)" stroke="var(--accent)" stroke-width="2"/><text x="220" y="177" text-anchor="middle" style="font-size:22px;fill:var(--bg)">2</text>
         <circle cx="330" cy="170" r="30" fill="var(--body)" stroke="var(--body-line)" stroke-width="2"/><text x="330" y="177" text-anchor="middle" class="m" style="font-size:22px">3</text>
-        <text x="20" y="214" class="m">Hold the left trigger: the menu appears. Flick the left stick toward an item.</text>
-        <text x="20" y="232" class="m">Let go of the trigger to use it. Keep the stick pushed about a second to change that slot&#39;s item.</text>
+        <text x="20" y="214" class="m">Hold the left trigger: four circles appear in the middle. Move your left hand toward one.</text>
+        <text x="20" y="232" class="m">Let go of the trigger to use it. Keep the hand there about 2 s (green) to change that item.</text>
       </svg>
-      <p class="note"><b>Tap the left trigger</b> without holding it and you use the recovery crystal. The game&#39;s consumables bar is hidden the rest of the time. While the trigger is held, left, up and right on the stick pick items 1, 2 and 3, and down picks the crystal. The stick does not move you while you choose.</p>
+      <p class="note"><b>Tap the left trigger</b> without holding it and you use the recovery crystal. The consumables are hidden the rest of the time. While the trigger is held, moving the left hand about 7 cm left, up or right picks items 1, 2 and 3 (the circles show arrows; the one you point at turns blue), and down picks the crystal. The choice stays when your hand comes back. The left stick keeps moving you while you choose.</p>
     </div>
   </div>
 
@@ -207,17 +207,17 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
         <tr><td>Swing the sword</td><td>Light attack (RB)</td></tr>
         <tr><td>Hold right grip and swing at once</td><td>Strong attack (RT)</td></tr>
         <tr><td>Hold right grip until it buzzes, then swing</td><td>Charge / Crush Attack (RT held briefly, then released)</td></tr>
-        <tr><td>Hold right trigger, swing up or down</td><td>Sword Skill 1 (shift + RB)</td></tr>
-        <tr><td>Hold right trigger, swing sideways</td><td>Sword Skill 2 (shift + RT)</td></tr>
-        <tr><td>Hold right trigger, stab forward</td><td>Sword Skill 3 (shift + A)</td></tr>
+        <tr><td>Hold right trigger, swing up or down</td><td>Sword Skill 1 (shift + the 1st equipped skill button)</td></tr>
+        <tr><td>Hold right trigger, swing sideways</td><td>Sword Skill 2 (shift + the 2nd equipped skill button)</td></tr>
+        <tr><td>Hold right trigger, stab forward</td><td>Sword Skill 3 (shift + the 3rd equipped skill button)</td></tr>
         <tr><td>Hold left grip</td><td>Guard (LB)</td></tr>
-        <tr><td>Lean or step away (B also works)</td><td>Quick skip</td></tr>
+        <tr><td>Lean or step away fast (B also works)</td><td>Dodge / quick skip (game X)</td></tr>
         <tr><td>Tap left trigger</td><td>Recovery crystal (D-pad Down)</td></tr>
-        <tr><td>Hold left trigger, flick left stick left / up / right, let go</td><td>Use item 1 / 2 / 3 (D-pad Left / Up / Right)</td></tr>
-        <tr><td>Hold left trigger, flick down, let go</td><td>Recovery crystal</td></tr>
-        <tr><td>Hold left trigger, keep the stick pushed about 1 s</td><td>Change that slot&#39;s item (long press)</td></tr>
+        <tr><td>Hold left trigger, move left hand left / up / right, let go</td><td>Use item 1 / 2 / 3 (D-pad Left / Up / Right)</td></tr>
+        <tr><td>Hold left trigger, move left hand down, let go</td><td>Recovery crystal</td></tr>
+        <tr><td>Hold left trigger, keep the hand in one direction about 2 s</td><td>Change that slot&#39;s item (long press)</td></tr>
         <tr><td>Left X, tap</td><td>Interact with items and pick them up (game B)</td></tr>
-        <tr><td>Left X, hold about 0.3 s</td><td>Doors, talking, checkpoints (game X, kept down while you hold)</td></tr>
+        <tr><td>Left X, hold about 0.3 s</td><td>Doors, talking and checkpoints. Always X for you: the mod presses the button the game needs (X for doors and talking, A at checkpoints)</td></tr>
         <tr><td>Right stick pressed twice</td><td>Open the map (Back)</td></tr>
         <tr><td>Y</td><td>Team / partner actions (the game&#39;s own Y)</td></tr>
         <tr><td>Left stick fully forward</td><td>Sprint (L3)</td></tr>
@@ -233,11 +233,11 @@ th { color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: up
       <li>Open the UEVR menu by clicking <b>both thumbsticks in together</b>, or press <b>Insert</b> on the keyboard.</li>
       <li>Go to <b>LuaLoader</b>, then <b>Script UI</b>. The sword and shield angle buttons are at the top, the gesture settings are below the HUD sliders.</li>
       <li><b>Swing speed needed</b> is now 4.5 m/s: lower it if swings do not register, raise it if arm movements attack by accident.</li>
-      <li><b>Selector: how far to push the left stick</b>: lower it if item picking feels stiff.</li>
+      <li><b>Consumables: hand movement to pick</b> (7 cm): lower it if picking feels stiff, raise it if items get picked by accident.</li>
       <li>The checkbox <b>Grip/trigger never attack on their own</b> brings the normal buttons back if a menu needs them.</li>
       <li>The same short guide is in the UEVR menu: <b>LuaLoader</b>, <b>Script UI</b>, <b>How to play (controls)</b>. Pictures cannot be shown there, so use this page for those.</li>
-      <li><b>First person lock</b> (same menu): stand in a first person view that feels right, press <b>Calibrate first person</b>, then tick <b>Keep first person</b>. The view then stays at your character's head. It switches itself off in cutscenes and when the game takes control away from you, and the menu has a box to force it off if one slips through.</li>
-      <li>If anything misbehaves, untick <b>SEND game input for gestures</b>. It takes effect at once.</li>
+      <li><b>Camera</b>: always first person, at your character's eyes, from the first frame of every level, also in cutscenes. Nothing to calibrate. In cutscenes your view direction stays where it was and only your head turns it. Sliders in the same menu move the eye point; the box <b>First person camera</b> turns it off for emergencies, and <b>Cutscene camera turns the wrong way: flip</b> fixes the direction if a cutscene turns you the wrong way.</li>
+      <li>If anything misbehaves, untick <b>Send game input for gestures</b>. It takes effect at once.</li>
     </ul>
   </div>
 </main>

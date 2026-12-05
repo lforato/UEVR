@@ -18,7 +18,7 @@
 
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local SCAN_INTERVAL = 0.5
+local SCAN_INTERVAL = 1.0 -- full UserWidget scan at most once per second
 local CONFIG_VERSION = 23
 
 local defaults = {
@@ -121,16 +121,15 @@ local vector2d_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.
 local logged_once = {}
 local seen_names = {}
 local errors_logged = 0
-local skill_keys, skill_icons, skill_icons2, skill_sk = {}, {}, {}, {}   -- per skill: key widget, glyph Image, skill-icon widget
-local apply_consume_arrows   -- defined further down (needs the texture helpers)
-local consume_g1, consume_g2, consume_orig, consume_arrows_on = {}, {}, {}, false   -- DPad-guide glyph images by position name
-local skill_slots = {}    -- 1,2,3 -> the skill button widgets of the skills HUD (shift + RB / RT / A)
 -- all six slots of the game's skill HUD, by position name; the three used by the gestures are the first three EQUIPPED ones
 local SLOT_ORDER = { "VirtualRightTop", "VirtualRightBottom", "Bottom", "Right", "Left", "Top" }
 local SLOT_BUTTON = { VirtualRightTop = "RB", VirtualRightBottom = "RT", Bottom = "A", Right = "B", Left = "X", Top = "Y" }
-local skill_key_by, skill_sk_by, skill_img_by, skill_g1_by, skill_g2_by = {}, {}, {}, {}, {}
-local skill_order = {}       -- slot names in use, in gesture order
-local consume_slots = {}  -- 1 left, 2 up, 3 right, 4 down -> the circle widgets of the consumables HUD
+local CONSUME_NAMES = { "Left", "UP", "Right", "Down" }   -- DPadGuide KeyAssign_<name>: 1 left, 2 up, 3 right, 4 down
+-- Widget references captured by the scan (UserWidgets only). They are re-captured from fresh objects on
+-- every scan and validated with UEVR_UObjectHook.exists() before every use between scans.
+local W = { fguide = nil, dguide = nil, key = {}, sk = {}, ckey = {} }
+local guide_base = {}     -- "skills" / "consumables" -> { dx, dy, rule } (layout computed by the scan)
+local skill_order = {}    -- slot names in use, in gesture order
 local anchor_cache = {} -- widget address -> { ax, ay, ok }
 local status = { scanned = 0, cockpit = 0, moved = 0, anchors_ok = 0, anchors_failed = 0, matches = {} }
 
@@ -359,29 +358,15 @@ local function process_widget(widget, full, w, h)
     dy = dy - comp * (1.0 - cached.ay)
 
     if rule and rule.keep_vertical then dy = 0.0 end -- keep the game's own vertical position
-    local scale_rule = rule
-    local sel_state = rawget(_G, "SAO_CONSUME")
-    if rule and rule.name == "consumables" and sel_state and sel_state.active then
-        -- quick-use selector open: bring the consumables widget to the middle of the view, bigger
-        local ui = config.consume_ui or {}
-        dx = dx + (ui.dx or 0.25) * w
-        dy = dy - (ui.dy or 0.28) * h
-        scale_rule = { scale = ui.scale or 2.0, pivot_x = rule.pivot_x, pivot_y = rule.pivot_y }
+    if rule and (rule.name == "skills" or rule.name == "consumables") then
+        -- shown / hidden / moved every frame by guides_tick (driven by the triggers); the scan only provides the layout
+        guide_base[rule.name] = { dx = dx, dy = dy, rule = rule, dirty = true }
+        if rule.name == "skills" then W.fguide = widget else W.dguide = widget end
+        status.moved = status.moved + 1
+        status.matches[rule.name] = (status.matches[rule.name] or 0) + 1
+        return
     end
-    if rule and rule.name == "consumables" then
-        -- the consumables bar is only visible while the consumable button is held
-        local shown = (sel_state ~= nil and sel_state.active == true) and 1.0 or 0.0
-        local okv = pcall(function() widget:SetRenderOpacity(shown) end)
-        if not okv then pcall(function() widget:call("SetRenderOpacity", shown) end) end
-    end
-    if rule and rule.name == "skills" then
-        -- the sword-skill circles are only visible while the right trigger is held
-        local sk = rawget(_G, "SAO_SKILL")
-        local shown = (sk ~= nil and sk.active == true) and 1.0 or 0.0
-        local okv = pcall(function() widget:SetRenderOpacity(shown) end)
-        if not okv then pcall(function() widget:call("SetRenderOpacity", shown) end) end
-    end
-    apply_scale(widget, scale_rule, name)
+    apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
         if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
@@ -397,6 +382,9 @@ local function scan()
     local w, h = ui_size()
     status.scanned, status.cockpit, status.moved = 0, 0, 0
     for k in pairs(status.matches) do status.matches[k] = 0 end
+    -- fresh references every scan (objects returned by the enumeration are alive right now)
+    W.fguide, W.dguide, W.key, W.sk, W.ckey = nil, nil, {}, {}, {}
+    if #widgets > 6000 then log_once("many_widgets", "[sao_hud] note: " .. #widgets .. " user widgets enumerated per scan") end
 
     for _, widget in ipairs(widgets) do
         local full = widget:get_full_name()
@@ -415,27 +403,16 @@ local function scan()
                 log_once("cockpit", "[sao_hud] live cockpit found")
             end
 
-            local fbt = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.(.+)$")
+            -- skill / consumable circles (UserWidgets; the Image widgets inside them are read through properties)
+            local fbt = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.FaceButtonGuide%.WidgetTree_%d+%.([%w_]+)$")
             if fbt then
                 local nm = fbt:match("^KeyAssign_(%a+)$")
-                if nm then skill_key_by[nm] = widget end
+                if nm then W.key[nm] = widget end
                 nm = fbt:match("^SkillIcon_(%a+)$")
-                if nm then skill_sk_by[nm] = widget end
-                nm = fbt:match("^SkillIcon_(%a+)%.WidgetTree_%d+%.SkillIconImage$")
-                if nm then skill_img_by[nm] = widget end
-                nm = fbt:match("^KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIcon%.WidgetTree_%d+%.Icon$")
-                if nm then skill_g1_by[nm] = widget end
-                nm = fbt:match("^KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
-                if nm then skill_g2_by[nm] = widget end
-            end            local dg = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIcon%.WidgetTree_%d+%.Icon$")
-            if dg then consume_g1[dg] = widget end
-            local dg2 = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)%.WidgetTree_%d+%.ButtonIconBack%.WidgetTree_%d+%.Icon$")
-            if dg2 then consume_g2[dg2] = widget end
-            local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
-            if slot_name then
-                local n = (slot_name == "Left" and 1) or (slot_name == "UP" and 2) or (slot_name == "Right" and 3) or (slot_name == "Down" and 4) or nil
-                if n then consume_slots[n] = widget end
+                if nm then W.sk[nm] = widget end
             end
+            local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
+            if slot_name then W.ckey[slot_name] = widget end
 
             local ok, err = pcall(process_widget, widget, full, w, h)
             if not ok then log_error("process_widget", err) end
@@ -466,6 +443,7 @@ local function apply_hand_offsets(state, offsets)
 end
 
 local weapon_cut = false
+local count_attached = 0
 local weapon_dirty = false -- set when the offsets change in the overlay: re-apply to attached parts
 local function weapon_tick(delta)
     local wc = config.weapons
@@ -497,7 +475,7 @@ local function weapon_tick(delta)
         weapon_timer = 99.0
     end
     weapon_timer = weapon_timer + delta
-    if weapon_timer < 1.5 and not weapon_dirty then return end
+    if weapon_timer < ((count_attached or 0) >= 2 and 5.0 or 2.0) and not weapon_dirty then return end
     weapon_timer = 0.0
 
     local hook = get_hook()
@@ -539,134 +517,70 @@ local function weapon_tick(delta)
     end
     weapon_dirty = false
     weapon_status = string.format("%d part(s) attached", count)
+    count_attached = count
 end
--- One-off research logging for the weapon-in-hand work: which objects are the player, the weapon,
--- the shield. Runs a few times after the game starts; read the "[sao_discover]" lines in the log.
-local discover_runs, discover_timer = 0, 0.0
-local DISCOVER_WORDS = { "weapon", "sword", "shield", "blade", "rapier", "mace", "dagger", "sheath", "scabbard", "equip" }
-local function discover_player(delta)
-    if discover_runs >= 4 then return end
-    discover_timer = discover_timer + delta
-    if discover_timer < (discover_runs == 0 and 25.0 or 90.0) then return end
-    discover_timer = 0.0
-    discover_runs = discover_runs + 1
-    log_line("[sao_discover] run " .. discover_runs)
-
-    local pc = uevr.api:get_player_controller(0)
-    log_line("[sao_discover] controller: " .. tostring(pc and pc:get_full_name()))
-    local okp, pawn = pcall(function() return pc:K2_GetPawn() end)
-    log_line("[sao_discover] pawn: " .. tostring(okp and pawn and pawn:get_full_name()))
-    local pawn_name = okp and pawn and pawn:get_full_name() or nil
-
-    for _, classname in ipairs({ "Class /Script/Engine.SkeletalMeshComponent", "Class /Script/Engine.StaticMeshComponent", "Class /Script/Engine.Actor" }) do
-        local cls = uevr.api:find_uobject(classname)
-        local objs = cls and cls:get_objects_matching(false) or {}
-        local logged = 0
-        for _, obj in ipairs(objs) do
-            local full = obj:get_full_name()
-            if not string.find(full, "Default__", 1, true) then
-                local lower = string.lower(full)
-                local hit = false
-                for _, word in ipairs(DISCOVER_WORDS) do
-                    if string.find(lower, word, 1, true) then hit = true break end
-                end
-                local pawn_owned = pawn_name ~= nil and string.find(full, (pawn_name:match("[%w_]+$") or "?"), 1, true)
-                if (hit or pawn_owned) and logged < 80 then
-                    logged = logged + 1
-                    log_line("[sao_discover] " .. classname:match("%.(%w+)$") .. " " .. full)
-                end
-            end
-        end
-    end
-end
-
--- Research: the game's input actions and which keys they are bound to (for gesture -> button mapping)
-local input_scanned = false
-local function discover_input(delta)
-    if input_scanned or discover_runs < 1 then return end
-    log_line("[sao_input] ---- scan v4")
-    input_scanned = true
-    local function name_of(o) return o and o:get_full_name() or "nil" end
-    local actions = uevr.api:find_uobject("Class /Script/EnhancedInput.InputAction")
-    local list = actions and actions:get_objects_matching(false) or {}
-    local n = 0
-    for _, a in ipairs(list) do
-        local full = a:get_full_name()
-        if not string.find(full, "Default__", 1, true) and n < 120 then
-            n = n + 1
-            log_line("[sao_input] action " .. full)
-        end
-    end
-    local ctxc = uevr.api:find_uobject("Class /Script/EnhancedInput.InputMappingContext")
-    local ctxs = ctxc and ctxc:get_objects_matching(false) or {}
-    for _, ctx in ipairs(ctxs) do
-        local full = ctx:get_full_name()
-        if not string.find(full, "Default__", 1, true) and string.find(full, "IMC_GP_Quest", 1, true) then
-            log_line("[sao_input] context " .. full)
-            pcall(function()
-                local c = ctx:get_class()
-                local depth = 0
-                while c ~= nil and depth < 4 do
-                    local f = c:get_child_properties()
-                    local names = {}
-                    while f ~= nil do
-                        names[#names + 1] = f:get_fname():to_string() .. ":" .. f:get_class():get_fname():to_string()
-                        f = f:get_next()
-                    end
-                    log_line("[sao_input]   props of " .. c:get_full_name() .. ": " .. table.concat(names, ", "))
-                    c = c:get_super()
-                    depth = depth + 1
-                end
-            end)
-            local ok, err = pcall(function()
-                local maps = ctx.DefaultKeyMappings.Mappings
-                local count = #maps
-                log_line("[sao_input]   mappings: " .. tostring(count))
-                for i = 1, count do
-                    local m = maps[i]
-                    local act = m.Action and m.Action:get_full_name():match("%.([%w_]+)$") or "?"
-                    local key = "?"
-                    pcall(function() key = m.Key.KeyName:to_string() end)
-                    log_line(string.format("[sao_input]   %s <- %s", act, key))
-                end
-            end)
-            if not ok then log_line("[sao_input]   mappings unreadable: " .. tostring(err)) end
-        end
-    end
-end
+-- ---------------------------------------------------------------------------
+-- Skill / consumable guides: shown only while their trigger is held, re-asserted every frame
+-- (the game animates these widgets, so a value set once can be overwritten).
+-- Cost per frame: a few UFunction calls on 2-12 cached widgets, each validated with
+-- UEVR_UObjectHook.exists() first (a cheap set lookup that is safe even for freed pointers).
+-- ---------------------------------------------------------------------------
 local elapsed = 0.0
--- Quick-use selector (driven by the motion module through the SAO_CONSUME global)
-local consume_prev_active, consume_prev_sel, consume_prev_assigned = false, nil, false
-local function tint_circle(n, r, g, b)
-    local wdg = consume_slots[n]
-    if wdg then pcall(function() wdg:call("SetColorAndOpacity", make_color(r, g, b, 1.0)) end) end
-end
-local function consume_visual()
-    local c = rawget(_G, "SAO_CONSUME")
-    local active = c ~= nil and c.active == true
-    local sel = active and c.sel or nil
-    local assigned = active and c.assigned == true
-    if active ~= consume_prev_active then
-        consume_prev_active = active
-        consume_prev_sel, consume_prev_assigned = -1, false
-        elapsed = SCAN_INTERVAL
-        if not active then for n = 1, 4 do tint_circle(n, 1.0, 1.0, 1.0) end end
-        pcall(apply_consume_arrows, active)
-    end
-    if active and not consume_arrows_on then pcall(apply_consume_arrows, true) end
-    if active then elapsed = math.max(elapsed, SCAN_INTERVAL - 0.15) end   -- keep re-asserting the show / position while it is open
-    if active and (sel ~= consume_prev_sel or assigned ~= consume_prev_assigned) then
-        consume_prev_sel, consume_prev_assigned = sel, assigned
-        for n = 1, 4 do
-            if n == sel and assigned then tint_circle(n, 0.3, 1.0, 0.45)
-            elseif n == sel then tint_circle(n, 0.2, 0.55, 1.0)
-            else tint_circle(n, 0.5, 0.5, 0.5) end
-        end
-    end
+
+local function valid(o)
+    if o == nil then return false end
+    local ok, res = pcall(function() return UEVR_UObjectHook.exists(o) end)
+    return ok and res == true
 end
 
--- Skill circles in a row + direction markers made from textures the game already ships with:
--- skill 1 = up/down double arrow, skill 2 = left/right double arrow (two single arrows back to back), skill 3 = a dot
+local guide_err = { n = 0, off = false }
+local function guide_call(o, fn, ...)
+    if guide_err.off or not valid(o) then return false end
+    local ok, err = pcall(o.call, o, fn, ...)
+    if not ok then
+        guide_err.n = guide_err.n + 1
+        log_line("[sao_hud] guide error " .. guide_err.n .. " (" .. fn .. "): " .. tostring(err))
+        if guide_err.n >= 8 then
+            guide_err.off = true
+            log_line("[sao_hud] skill / consumable guides switched OFF after 8 errors (HUD layout keeps working)")
+        end
+    end
+    return ok
+end
+
+-- child Image of a UserWidget through its blueprint variable (no object enumeration)
+local function child(o, prop)
+    if not valid(o) then return nil end
+    local ok, c = pcall(function() return o[prop] end)
+    if ok and (type(c) == "userdata" or type(c) == "table") and valid(c) then return c end
+    return nil
+end
+
+local function visible(o)
+    if not valid(o) then return nil end
+    local ok, v = pcall(function() return o:GetVisibility() end)
+    if not ok or v == nil then return nil end
+    return v ~= 1 and v ~= 2       -- 1 = Collapsed, 2 = Hidden
+end
+
+-- textures shipped with the game, looked up by their full path (no Texture2D enumeration)
+local TEX_PATH = {
+    T_Console_Tub_Arrow = "/Game/ROD/Widget/Console/Texture/",
+    T_LongPressBG_Slective_Arrow = "/Game/ROD/Widget/Common/KeyAssign/",
+    T_Console_Parameter_Arrow = "/Game/ROD/Widget/Console/Texture/",
+    T_ChestMenu_Arrow = "/Game/ROD/Widget/Console/Texture/",
+    T_Infomation_Arrow = "/Game/ROD/Widget/Cockpit/Information/Texture/",
+    T_Wheel_TextBG_Arrow = "/Game/ROD/Widget/Cockpit/Wheel/",
+    T_ChatMenu_ArrowIcon = "/Game/ROD/Widget/Console/ChatMenu/Texture/",
+    T_Cockpit_Dot_V = "/Game/ROD/Widget/Cockpit/Common/Texture/",
+    T_Cockpit_Dot_Ellipse_H_Single = "/Game/ROD/Widget/Cockpit/Common/Texture/",
+    T_GaugeBossHP_GaugeBG_Dot = "/Game/ROD/Widget/Cockpit/UnitGauge/Texture/",
+    T_BadState_Gauge_Dot = "/Game/ROD/Widget/Cockpit/PlayerStatus/Texture/",
+    T_MonumentOfLife_Dot = "/Game/ROD/Widget/MonumentOfLife/Texture/",
+    T_AreaTitle_Dot_C_H = "/Game/ROD/Widget/Cockpit/AreaTitle/Texture/",
+    T_Console_Blacksmith_Circle_Dot = "/Game/ROD/Widget/Console/FX/",
+    T_Cockpit_AroundDot_Single_C_H = "/Game/ROD/Widget/Cockpit/Common/Texture/",
+}
 local ARROW_TEXTURES = {
     "T_Console_Tub_Arrow", "T_LongPressBG_Slective_Arrow", "T_Console_Parameter_Arrow", "T_ChestMenu_Arrow",
     "T_Infomation_Arrow", "T_Wheel_TextBG_Arrow", "T_ChatMenu_ArrowIcon",
@@ -675,131 +589,34 @@ local DOT_TEXTURES = {
     "T_Cockpit_Dot_V", "T_Cockpit_Dot_Ellipse_H_Single", "T_GaugeBossHP_GaugeBG_Dot", "T_BadState_Gauge_Dot",
     "T_MonumentOfLife_Dot", "T_AreaTitle_Dot_C_H", "T_Console_Blacksmith_Circle_Dot", "T_Cockpit_AroundDot_Single_C_H",
 }
-local skill_pos, skill_orig, skill_orig2, arrows_on = {}, {}, {}, false
-local tex_cache = {}
-
+local tex_cache, tex_retry = {}, {}
 local function find_texture(name)
-    if tex_cache[name] == nil then
-        local tex = nil
-        pcall(function()
-            local cls = uevr.api:find_uobject("Class /Script/Engine.Texture2D")
-            for _, o in ipairs(cls:get_objects_matching(false)) do
-                if string.find(o:get_full_name(), "/" .. name .. "." .. name, 1, true) then tex = o; break end
-            end
-        end)
-        tex_cache[name] = tex or false
+    local t = tex_cache[name]
+    if t and valid(t) then return t end
+    tex_cache[name] = nil
+    local now = os.clock()
+    if tex_retry[name] and now < tex_retry[name] then return nil end
+    tex_retry[name] = now + 5.0
+    local path = TEX_PATH[name]
+    if not path then return nil end
+    local ok, o = pcall(function() return uevr.api:find_uobject("Texture2D " .. path .. name .. "." .. name) end)
+    if ok and o ~= nil then
+        tex_cache[name] = o
+        log_once("tex_ok_" .. name, "[sao_hud] texture " .. name .. " found")
+        return o
     end
-    return tex_cache[name] or nil
-end
-local function skill_row_layout()
-    local c = config.skill_arrows
-    if not c.row then return end
-    for n = 1, 3 do
-        local key = skill_keys[n]
-        if key and not skill_pos[n] then
-            pcall(function() local v = key.Slot:GetPosition(); skill_pos[n] = { x = v.X, y = v.Y } end)
-        end
-    end
-    local p1 = skill_pos[1]
-    if not p1 then return end
-    for n = 1, 3 do
-        local p = skill_pos[n]
-        if p then
-            local dx, dy = p1.x + (n - 1) * c.gap - p.x, p1.y - p.y
-            if skill_keys[n] then set_translation(skill_keys[n], dx, dy, "skill_row") end
-            if skill_sk[n] then set_translation(skill_sk[n], dx, dy, "skill_row") end
-        end
-    end
+    log_once("tex_no_" .. name, "[sao_hud] texture " .. name .. " NOT loaded (will retry every 5 s)")
+    return nil
 end
 
-local function place(icon, tex, angle, dx, dy, scale)
-    icon:call("SetBrushFromTexture", tex, false)
-    icon:call("SetRenderTransformAngle", angle)
-    icon:call("SetRenderScale", make_vec2(scale, scale))
-    icon:call("SetRenderTranslation", make_vec2(dx, dy))
-    icon:call("SetRenderOpacity", 1.0)
-end
-
-local function reset_icon(icon, orig)
-    icon:call("SetBrushFromTexture", orig, false)
-    icon:call("SetRenderTransformAngle", 0.0)
-    icon:call("SetRenderScale", make_vec2(1.0, 1.0))
-    icon:call("SetRenderTranslation", make_vec2(0.0, 0.0))
-    icon:call("SetRenderOpacity", 1.0)
-end
-
-local function apply_arrows(on)
-    local c = config.skill_arrows
-    if not c.enabled then on = false end
-    local arrow = on and find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1]) or nil
-    local dot = on and find_texture(DOT_TEXTURES[c.dot] or DOT_TEXTURES[1]) or nil
-    local g, s, b = c.spread, c.scale, c.base_angle
-    for n = 1, 3 do
-        local a1, a2 = skill_icons[n], skill_icons2[n]
-        pcall(function()
-            if on and (arrow or dot) then
-                if a1 and skill_orig[n] == nil then skill_orig[n] = a1.Brush.ResourceObject or false end
-                if a2 and skill_orig2[n] == nil then skill_orig2[n] = a2.Brush.ResourceObject or false end
-                if n == 1 and arrow then
-                    if a1 then place(a1, arrow, -90 + b, 0, -g, s) end
-                    if a2 then place(a2, arrow, 90 + b, 0, g, s) end
-                elseif n == 2 and arrow then
-                    if a1 then place(a1, arrow, 180 + b, -g, 0, s) end
-                    if a2 then place(a2, arrow, 0 + b, g, 0, s) end
-                elseif n == 3 and dot then
-                    if a1 then place(a1, dot, 0, 0, 0, s) end
-                    if a2 then a2:call("SetRenderOpacity", 0.0) end
-                end
-            else
-                if a1 and skill_orig[n] then reset_icon(a1, skill_orig[n]); skill_orig[n] = nil end
-                if a2 and skill_orig2[n] then reset_icon(a2, skill_orig2[n]); skill_orig2[n] = nil end
-            end
-        end)
-    end
-    -- the skill slots that are not in use stay hidden while the skills show
-    local used = {}
-    for _, nm in ipairs(skill_order) do used[nm] = true end
-    for _, nm in ipairs(SLOT_ORDER) do
-        if not used[nm] then
-            for _, w in ipairs({ skill_sk_by[nm], skill_key_by[nm] }) do
-                pcall(function() w:call("SetRenderOpacity", on and 0.0 or 1.0) end)
-            end
-        end
-    end
-    arrows_on = on and (arrow ~= nil or dot ~= nil)
-end
--- the consumable circles show the left-stick direction to flick instead of the D-pad glyphs
-local CONSUME_ANGLE = { Left = 180, UP = -90, Right = 0, Down = 90 }
-apply_consume_arrows = function(on)
-    local c = config.skill_arrows
-    local tex = on and c.enabled and find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1]) or nil
-    for nm, ang in pairs(CONSUME_ANGLE) do
-        for _, icon in ipairs({ consume_g1[nm], consume_g2[nm] }) do
-            pcall(function()
-                if tex then
-                    if consume_orig[icon] == nil then consume_orig[icon] = icon.Brush.ResourceObject or false end
-                    icon:call("SetBrushFromTexture", tex, false)
-                    icon:call("SetRenderTransformAngle", ang + c.base_angle)
-                    icon:call("SetRenderScale", make_vec2(c.scale, c.scale))
-                elseif consume_orig[icon] then
-                    icon:call("SetBrushFromTexture", consume_orig[icon], false)
-                    icon:call("SetRenderTransformAngle", 0.0)
-                    icon:call("SetRenderScale", make_vec2(1.0, 1.0))
-                    consume_orig[icon] = nil
-                end
-            end)
-        end
-    end
-    consume_arrows_on = tex ~= nil
-end
+-- which skill slots are in use: the first three whose skill image is not collapsed (checked once per scan)
 local function rebuild_skill_slots()
-    -- equipped = the slot''s skill image is not collapsed (Collapsed == 1)
-    local equipped = {}
+    local equipped, report = {}, {}
     for _, nm in ipairs(SLOT_ORDER) do
-        local img = skill_img_by[nm]
-        local vis = nil
-        if img then pcall(function() vis = img:GetVisibility() end) end
-        if img ~= nil and vis ~= nil and vis ~= 1 and vis ~= 2 then equipped[#equipped + 1] = nm end
+        local img = child(W.sk[nm], "SkillIconImage")
+        local vis = img and visible(img) or nil
+        report[#report + 1] = nm .. "=" .. (img == nil and "?" or tostring(vis))
+        if vis == true then equipped[#equipped + 1] = nm end
     end
     if #equipped == 0 then equipped = { "VirtualRightTop", "VirtualRightBottom", "Bottom" } end
     local order = {}
@@ -807,60 +624,213 @@ local function rebuild_skill_slots()
     local changed = #order ~= #skill_order
     for i = 1, #order do if order[i] ~= skill_order[i] then changed = true end end
     if changed then
-        if arrows_on then apply_arrows(false) end
         skill_order = order
-        for i = 1, 3 do
-            local nm = order[i]
-            skill_keys[i] = nm and skill_key_by[nm] or nil
-            skill_slots[i] = skill_keys[i]
-            skill_sk[i] = nm and skill_sk_by[nm] or nil
-            skill_icons[i] = nm and skill_g1_by[nm] or nil
-            skill_icons2[i] = nm and skill_g2_by[nm] or nil
-        end
-        skill_pos = {}
         local buttons = {}
         for i = 1, #order do buttons[i] = SLOT_BUTTON[order[i]] end
         _G.SAO_SKILLMAP = buttons
-        log_line("[sao_hud] skill slots in use: " .. table.concat(order, ", ") .. "  (buttons " .. table.concat(buttons, ", ") .. ")")
+        log_line("[sao_hud] skill slots in use: " .. table.concat(order, ", ") .. "  (buttons " .. table.concat(buttons, ", ")
+            .. ")  equipped check: " .. table.concat(report, " "))
     end
 end
-local skill_prev_active, skill_prev_sel = false, -1
-local function tint_skill(n, r, g, b)
-    local wdg = skill_slots[n]
-    if wdg then pcall(function() wdg:call("SetColorAndOpacity", make_color(r, g, b, 1.0)) end) end
-end
-local function skill_visual()
-    local c = rawget(_G, "SAO_SKILL")
-    local active = c ~= nil and c.active == true
-    local sel = active and c.sel or nil
-    if active ~= skill_prev_active then
-        skill_prev_active, skill_prev_sel = active, -1
-        elapsed = SCAN_INTERVAL
-        if not active then for n = 1, 3 do tint_skill(n, 1.0, 1.0, 1.0) end end
-        apply_arrows(active)
+
+-- canvas position of a circle inside its guide (for the one-row layout); nil if unreadable
+local pos_cache = {}
+local function circle_pos(o, nm)
+    if not valid(o) then return nil end
+    local addr = o:get_address()
+    local c = pos_cache[addr]
+    if c ~= nil then return c or nil end
+    local ok, x, y, info = pcall(function()
+        local layout = o.Slot:GetLayout()
+        local off, an = layout.Offsets, layout.Anchors
+        return off.Left, off.Top, string.format("anchor %.2f,%.2f offset %.1f,%.1f size %.1f,%.1f align %.2f,%.2f",
+            an.Minimum.X, an.Minimum.Y, off.Left, off.Top, off.Right, off.Bottom, layout.Alignment.X, layout.Alignment.Y)
+    end)
+    if ok and type(x) == "number" and type(y) == "number" then
+        pos_cache[addr] = { x = x, y = y }
+        log_line("[sao_hud] circle " .. nm .. ": " .. info)
+        return pos_cache[addr]
     end
-    if active and not arrows_on then apply_arrows(true) end
-    if active and sel ~= skill_prev_sel then
-        skill_prev_sel = sel
-        for n = 1, 3 do
-            if n == sel then tint_skill(n, 0.2, 0.55, 1.0) else tint_skill(n, 0.5, 0.5, 0.5) end
+    pos_cache[addr] = false
+    log_line("[sao_hud] circle " .. nm .. ": canvas position NOT readable (" .. tostring(x) .. ") - keeping the game's arrangement")
+    return nil
+end
+
+local marker_check, marker_state = 0.0, {}
+-- put a texture on an Image (only when it differs: SetBrushFromTexture invalidates the layout)
+local function set_icon(icon, tex, angle, dx, dy, scale, key)
+    if not valid(icon) or tex == nil then return end
+    local cur = nil
+    pcall(function() cur = icon.Brush.ResourceObject end)
+    local same = false
+    pcall(function() same = cur ~= nil and cur:get_address() == tex:get_address() end)
+    if not same then
+        guide_call(icon, "SetBrushFromTexture", tex, false)
+        if not marker_state[key] then marker_state[key] = true; log_line("[sao_hud] marker " .. key .. " applied") end
+    end
+    guide_call(icon, "SetRenderTransformAngle", angle)
+    guide_call(icon, "SetRenderScale", make_vec2(scale, scale))
+    guide_call(icon, "SetRenderTranslation", make_vec2(dx, dy))
+    guide_call(icon, "SetVisibility", 4)        -- SelfHitTestInvisible: drawn
+    guide_call(icon, "SetRenderOpacity", 1.0)
+end
+
+local function skill_markers()
+    local c = config.skill_arrows
+    if not c.enabled then return end
+    local arrow = find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1])
+    local dot = find_texture(DOT_TEXTURES[c.dot] or DOT_TEXTURES[1])
+    local g, s, b = c.spread, c.scale, c.base_angle
+    for n = 1, 3 do
+        local nm = skill_order[n]
+        local key = nm and W.key[nm]
+        if key then
+            local a1 = child(child(key, "ButtonIcon"), "Icon")
+            local a2 = child(child(key, "ButtonIconBack"), "Icon")
+            if a1 == nil and a2 == nil then log_once("noicon_" .. nm, "[sao_hud] skill " .. n .. " (" .. nm .. "): glyph Image not reachable through ButtonIcon.Icon") end
+            if n == 1 then        -- up / down: two arrows back to back, vertical
+                set_icon(a1, arrow, -90 + b, 0, -g, s, "skill1_up")
+                set_icon(a2, arrow, 90 + b, 0, g, s, "skill1_down")
+            elseif n == 2 then    -- left / right
+                set_icon(a1, arrow, 180 + b, -g, 0, s, "skill2_left")
+                set_icon(a2, arrow, 0 + b, g, 0, s, "skill2_right")
+            else                  -- stab: a dot
+                set_icon(a1, dot, 0, 0, 0, s, "skill3_dot")
+                if a2 then guide_call(a2, "SetRenderOpacity", 0.0) end
+            end
+        end
+    end
+end
+
+local CONSUME_ANGLE = { Left = 180, UP = -90, Right = 0, Down = 90 }
+local function consume_markers()
+    local c = config.skill_arrows
+    if not c.enabled then return end
+    local arrow = find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1])
+    for _, nm in ipairs(CONSUME_NAMES) do
+        local key = W.ckey[nm]
+        if key then
+            local a1 = child(child(key, "ButtonIcon"), "Icon")
+            local a2 = child(child(key, "ButtonIconBack"), "Icon")
+            set_icon(a1, arrow, CONSUME_ANGLE[nm] + c.base_angle, 0, 0, c.scale, "consume_" .. nm)
+            if a2 then guide_call(a2, "SetRenderOpacity", 0.0) end
+        end
+    end
+end
+
+local function fresh(name)
+    local s = rawget(_G, name)
+    if type(s) ~= "table" or s.active ~= true then return nil end
+    if s.t ~= nil and (os.clock() - s.t) > 0.5 then return nil end   -- no controller reads for 0.5 s (disconnect, reload)
+    return s
+end
+
+local last = { skill = nil, consume = nil, csel = -1, cass = false }
+local prompt_check = 0.0
+local function guides_tick(delta)
+    if guide_err.off then return end
+    -- drop references to widgets that no longer exist (level change / cockpit rebuilt) until the next scan
+    if W.fguide and not valid(W.fguide) then W.fguide = nil; log_line("[sao_hud] skills guide gone (level change?) - waiting for the next scan") end
+    if W.dguide and not valid(W.dguide) then W.dguide = nil; log_line("[sao_hud] consumables guide gone (level change?) - waiting for the next scan") end
+    local w, h = ui_size()
+    local sk = fresh("SAO_SKILL")
+    local cs = fresh("SAO_CONSUME")
+    local sk_on, cs_on = sk ~= nil, cs ~= nil
+    marker_check = marker_check - delta
+
+    -- sword skills (right trigger): the guide itself, then the three used circles in one row
+    local fb = guide_base.skills
+    if W.fguide and fb then
+        guide_call(W.fguide, "SetRenderOpacity", sk_on and 1.0 or 0.0)
+        if fb.dirty or sk_on ~= last.skill then
+            fb.dirty = false
+            apply_scale(W.fguide, fb.rule, "skills")
+            set_translation(W.fguide, fb.dx, fb.dy, "skills")
+        end
+        if sk_on then
+            if sk_on ~= last.skill then log_line("[sao_hud] skills shown (right trigger)") end
+            local used = {}
+            for _, nm in ipairs(skill_order) do used[nm] = true end
+            local pts, cx, cy, np = {}, 0.0, 0.0, 0
+            for n, nm in ipairs(skill_order) do
+                local p = config.skill_arrows.row and circle_pos(W.key[nm], nm) or nil
+                if p then pts[n] = p; cx = cx + p.x; cy = cy + p.y; np = np + 1 end
+            end
+            local row_ok = np == #skill_order and np > 0
+            if row_ok then cx, cy = cx / np, cy / np end
+            for n, nm in ipairs(skill_order) do
+                local dx, dy = 0.0, 0.0
+                if row_ok then
+                    dx = cx + (n - (np + 1) / 2) * config.skill_arrows.gap - pts[n].x
+                    dy = cy - pts[n].y
+                end
+                guide_call(W.key[nm], "SetRenderTranslation", make_vec2(dx, dy))
+                guide_call(W.sk[nm], "SetRenderTranslation", make_vec2(dx, dy))
+                guide_call(W.sk[nm], "SetRenderOpacity", 1.0)
+                guide_call(W.key[nm], "SetRenderOpacity", 1.0)   -- the marker circle (the game fades it with shift)
+                local tint = (sk.sel == n) and { 0.2, 0.55, 1.0 } or { 1.0, 1.0, 1.0 }
+                guide_call(W.sk[nm], "SetColorAndOpacity", make_color(tint[1], tint[2], tint[3], 1.0))
+            end
+            for _, nm in ipairs(SLOT_ORDER) do
+                if not used[nm] then
+                    guide_call(W.sk[nm], "SetRenderOpacity", 0.0)
+                    guide_call(W.key[nm], "SetRenderOpacity", 0.0)
+                end
+            end
+            if marker_check <= 0.0 or sk_on ~= last.skill then skill_markers() end
+        end
+    end
+    last.skill = sk_on
+
+    -- consumables (left trigger): big in the middle, arrows for the hand directions, hovered = blue, change item = green
+    local db = guide_base.consumables
+    if W.dguide and db then
+        guide_call(W.dguide, "SetRenderOpacity", cs_on and 1.0 or 0.0)
+        if cs_on then
+            local ui = config.consume_ui or {}
+            set_translation(W.dguide, db.dx + (ui.dx or 0.25) * w, db.dy - (ui.dy or 0.28) * h, "consumables")
+            apply_scale(W.dguide, { scale = ui.scale or 2.0, pivot_x = db.rule.pivot_x, pivot_y = db.rule.pivot_y }, "consumables")
+            if cs_on ~= last.consume then log_line("[sao_hud] consumables shown (left trigger)") end
+            if cs_on ~= last.consume or marker_check <= 0.0 or cs.sel ~= last.csel or (cs.assigned == true) ~= last.cass then
+                last.csel, last.cass = cs.sel, cs.assigned == true
+                for n, nm in ipairs(CONSUME_NAMES) do
+                    local col = { 0.5, 0.5, 0.5 }
+                    if n == cs.sel then col = cs.assigned and { 0.3, 1.0, 0.45 } or { 0.2, 0.55, 1.0 } end
+                    guide_call(W.ckey[nm], "SetColorAndOpacity", make_color(col[1], col[2], col[3], 1.0))
+                    guide_call(W.ckey[nm], "SetRenderOpacity", 1.0)
+                end
+                consume_markers()
+            end
+        elseif cs_on ~= last.consume or db.dirty then
+            db.dirty = false
+            set_translation(W.dguide, db.dx, db.dy, "consumables")
+            apply_scale(W.dguide, db.rule, "consumables")
+            last.csel = -1
+        end
+    end
+    last.consume = cs_on
+    if marker_check <= 0.0 then marker_check = 0.3 end
+
+    -- interaction prompt for the motion module: is the game's "interact (X)" icon shown?
+    prompt_check = prompt_check - delta
+    if prompt_check <= 0.0 then
+        prompt_check = 0.2
+        local acc = child(W.fguide, "AccessIcon")
+        if acc then
+            local v = visible(acc)
+            _G.SAO_PROMPT = { access = v, t = os.clock() }
+            if v ~= last.access then last.access = v; log_line("[sao_hud] interact (X) icon " .. (v and "shown" or "hidden")) end
+        else
+            _G.SAO_PROMPT = nil
+            if W.fguide then log_once("no_access", "[sao_hud] FaceButtonGuide.AccessIcon not readable: X hold will press X") end
         end
     end
 end
 
 local function tick(engine, delta)
-    local okr, errr = pcall(skill_row_layout)
-    if not okr then log_error("skill_row", errr) end
-    local okb, errb = pcall(rebuild_skill_slots)
-    if not okb then log_error("rebuild_skill_slots", errb) end
-    local oks, errs = pcall(skill_visual)
-    if not oks then log_error("skill_visual", errs) end
-    local okc, errc = pcall(consume_visual)
-    if not okc then log_error("consume_visual", errc) end
-    local okd, errd = pcall(discover_player, delta)
-    if not okd then log_error("discover_player", errd) end
-    local oki, erri = pcall(discover_input, delta)
-    if not oki then log_error("discover_input", erri) end
+    delta = delta or 0.0
+    local okg, errg = pcall(guides_tick, delta)
+    if not okg then log_error("guides_tick", errg) end
     local okw, errw = pcall(weapon_tick, delta)
     if not okw then log_error("weapon_tick", errw) end
     elapsed = elapsed + delta
@@ -870,6 +840,8 @@ local function tick(engine, delta)
     if not ok_cfg then log_error("reload_config", err_cfg) end
     local ok, err = pcall(scan)
     if not ok then log_error("scan", err) end
+    local okb, errb = pcall(rebuild_skill_slots)
+    if not okb then log_error("rebuild_skill_slots", errb) end
 end
 
 -- ---------------------------------------------------------------------------
@@ -883,18 +855,18 @@ local function draw_ui()
     local ch1, v1 = imgui.checkbox("Skill arrows##sa_en", sa.enabled); if ch1 then sa.enabled = v1; save_config() end
     local ch2, v2 = imgui.checkbox("Circles side by side##sa_row", sa.row); if ch2 then sa.row = v2; save_config() end
     if imgui.button("Next arrow image (" .. tostring(sa.texture) .. "/" .. #ARROW_TEXTURES .. ")##sa_tex") then
-        sa.texture = sa.texture % #ARROW_TEXTURES + 1; apply_arrows(false); apply_arrows(true); save_config()
+        sa.texture = sa.texture % #ARROW_TEXTURES + 1; marker_check = 0.0; save_config()
     end
     imgui.same_line()
     if imgui.button("Next dot image (" .. tostring(sa.dot) .. "/" .. #DOT_TEXTURES .. ")##sa_dot") then
-        sa.dot = sa.dot % #DOT_TEXTURES + 1; apply_arrows(false); apply_arrows(true); save_config()
+        sa.dot = sa.dot % #DOT_TEXTURES + 1; marker_check = 0.0; save_config()
     end
     if imgui.button("Rotate arrows 90##sa_rot") then
-        sa.base_angle = (sa.base_angle + 90) % 360; apply_arrows(true); save_config()
+        sa.base_angle = (sa.base_angle + 90) % 360; marker_check = 0.0; save_config()
     end
     local ch3, v3 = imgui.slider_float("Circle gap##sa_gap", sa.gap, 60, 260); if ch3 then sa.gap = v3; save_config() end
-    local ch5, v5 = imgui.slider_float("Arrow spread##sa_sp", sa.spread, 0, 50); if ch5 then sa.spread = v5; apply_arrows(true); save_config() end
-    local ch4, v4 = imgui.slider_float("Arrow size##sa_sc", sa.scale, 0.5, 2.5); if ch4 then sa.scale = v4; apply_arrows(true); save_config() end
+    local ch5, v5 = imgui.slider_float("Arrow spread##sa_sp", sa.spread, 0, 50); if ch5 then sa.spread = v5; marker_check = 0.0; save_config() end
+    local ch4, v4 = imgui.slider_float("Arrow size##sa_sc", sa.scale, 0.5, 2.5); if ch4 then sa.scale = v4; marker_check = 0.0; save_config() end
     imgui.separator()
     imgui.text("Weapon / shield in hands")
     local w_changed, w_value = imgui.checkbox("Attach weapon (right) and shield (left) to the controllers", config.weapons.enabled)
