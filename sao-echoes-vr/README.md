@@ -45,3 +45,17 @@ The HUD is one live widget, `WBP_Cockpit`, with named children (`Minimap`, `Face
 3. UEVR overlay values (distance, size, offsets) are set from `uevr_settings` on load.
 
 The overlay type is **Quad**, so `UI_Cylinder_Angle` has no effect for this profile.
+
+## Motion controls (step 2/3 groundwork)
+
+`data/sao_motion_module.lua` (loaded by the same loader) detects Quest 3 gestures:
+
+* **Swing** - right hand faster than `swing_speed`; sideways = light attack, overhead/thrust = heavy.
+* **Drink** - a hand held at the mouth for `mouth_hold` seconds uses the selected consumable.
+* **Guard** - left hand raised in front of the face holds the guard button.
+
+It is detect-only by default: you feel a buzz and gestures are logged to `sao_widget_log.txt`.
+Tick **SEND game input for gestures** in LuaLoader > Script UI once the button mapping in
+`sao_motion_config.json` (`buttons`) is verified in the game. The mapping is a best guess.
+The loader changed (it now handles several modules and gamepad input), so reset scripts in the UEVR
+overlay (or restart the game) once after installing.

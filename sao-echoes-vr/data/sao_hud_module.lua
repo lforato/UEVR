@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 19
+local CONFIG_VERSION = 20
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -58,7 +58,7 @@ local defaults = {
     -- fallback_ax / fallback_ay : anchor used if the slot anchor cannot be read (0..1)
     rules = {
         -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
-        { name = "minimap",          nudge_px = -30, child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        { name = "minimap",          nudge_px = -30, child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = -0.04,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
         -- Health / stamina / soul gauges (top-left): mirror the minimap's distance from its edge.
         { name = "player_gauges",    nudge_px = 30, child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
         { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
@@ -75,8 +75,8 @@ local defaults = {
         { name = "system_notice",    nudge_px = 30, child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.03,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
         -- Character conversation windows sat too far right: shift them left (anchor unreadable, so fixed only).
-        { name = "dialogue_message", nudge_px = -30, toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
-        { name = "dialogue_window",  nudge_px = -30, toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_message", nudge_px = -30, toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_window",  nudge_px = -30, toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.30, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
     },
 }
 

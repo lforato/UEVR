@@ -1,20 +1,22 @@
 -- SAO: Echoes of Aincrad - VR mod loader (UEVR Lua plugin)
 --
--- This tiny script never needs to change. It loads the real logic from sao_hud_module.lua
--- (in UEVR's per-game "data" folder) and RELOADS it automatically whenever that file changes,
--- so edits show up in the running game within about a second: no restart, no re-injecting.
+-- This tiny script rarely needs to change. It loads the real logic from the module files in UEVR's
+-- per-game "data" folder and RELOADS each one automatically whenever it changes, so edits show up in
+-- the running game within about a second: no restart, no re-injecting.
 --
--- The module must return a table { tick = function(engine, delta), draw_ui = function() }
--- and must not register UEVR callbacks itself (they would be duplicated on every reload).
+-- A module returns a table with any of: tick(engine, delta), xinput(retval, user_index, state),
+-- draw_ui(). Modules must not register UEVR callbacks themselves (they would be duplicated on reload).
 
-local MODULE_FILE = "sao_hud_module.lua" -- relative paths resolve to the per-game data folder
+local MODULES = {
+    { file = "sao_hud_module.lua",    name = "hud" },
+    { file = "sao_motion_module.lua", name = "motion" },
+}
 local LOG_FILE = "sao_widget_log.txt"
 local CHECK_INTERVAL = 1.0
 
-local module = nil
-local last_source = nil
 local elapsed = CHECK_INTERVAL -- check immediately on the first tick
-local first_load_done = false
+local state = {}               -- name -> { module, last_source, warned_missing }
+for _, m in ipairs(MODULES) do state[m.name] = { module = nil, last_source = nil } end
 
 local function log_line(text)
     local f = io.open(LOG_FILE, "a")
@@ -24,34 +26,44 @@ local function log_line(text)
     end
 end
 
-local function try_load_module()
-    local f = io.open(MODULE_FILE, "r")
+local function try_load(m)
+    local st = state[m.name]
+    local f = io.open(m.file, "r")
     if not f then
-        if not first_load_done then
-            first_load_done = true
-            log_line("[sao_loader] " .. MODULE_FILE .. " not found in the data folder - run install.ps1")
+        if not st.warned_missing then
+            st.warned_missing = true
+            log_line("[sao_loader] " .. m.file .. " not found in the data folder - run install.ps1")
         end
         return
     end
     local source = f:read("*a")
     f:close()
 
-    if source == last_source then return end
-    last_source = source
-    first_load_done = true
+    if source == st.last_source then return end
+    st.last_source = source
 
-    local chunk, parse_err = load(source, "sao_hud_module")
+    local chunk, parse_err = load(source, m.name)
     if not chunk then
-        log_line("[sao_loader] module parse error (keeping the previous version): " .. tostring(parse_err))
+        log_line("[sao_loader] " .. m.name .. " parse error (keeping the previous version): " .. tostring(parse_err))
         return
     end
 
     local ok, result = pcall(chunk)
     if ok and type(result) == "table" then
-        module = result
-        log_line("[sao_loader] module (re)loaded")
+        st.module = result
+        log_line("[sao_loader] " .. m.name .. " module (re)loaded")
     else
-        log_line("[sao_loader] module failed to run (keeping the previous version): " .. tostring(result))
+        log_line("[sao_loader] " .. m.name .. " failed to run (keeping the previous version): " .. tostring(result))
+    end
+end
+
+local function call_all(fn_name, ...)
+    for _, m in ipairs(MODULES) do
+        local mod = state[m.name].module
+        if mod ~= nil and mod[fn_name] ~= nil then
+            local ok, err = pcall(mod[fn_name], ...)
+            if not ok then log_line("[sao_loader] " .. m.name .. "." .. fn_name .. " error: " .. tostring(err)) end
+        end
     end
 end
 
@@ -59,21 +71,28 @@ uevr.sdk.callbacks.on_pre_engine_tick(function(engine, delta)
     elapsed = elapsed + delta
     if elapsed >= CHECK_INTERVAL then
         elapsed = 0.0
-        local ok, err = pcall(try_load_module)
-        if not ok then log_line("[sao_loader] load error: " .. tostring(err)) end
+        for _, m in ipairs(MODULES) do
+            local ok, err = pcall(try_load, m)
+            if not ok then log_line("[sao_loader] load error (" .. m.name .. "): " .. tostring(err)) end
+        end
     end
+    call_all("tick", engine, delta)
+end)
 
-    if module ~= nil and module.tick ~= nil then
-        local ok, err = pcall(module.tick, engine, delta)
-        if not ok then log_line("[sao_loader] tick error: " .. tostring(err)) end
-    end
+uevr.sdk.callbacks.on_xinput_get_state(function(retval, user_index, xstate)
+    call_all("xinput", retval, user_index, xstate)
 end)
 
 uevr.sdk.callbacks.on_draw_ui(function()
-    if module ~= nil and module.draw_ui ~= nil then
-        local ok, err = pcall(module.draw_ui)
-        if not ok then imgui.text("sao_hud draw error: " .. tostring(err)) end
-    else
-        imgui.text("SAO HUD module not loaded yet (run install.ps1, then play)")
+    local any = false
+    for _, m in ipairs(MODULES) do
+        local mod = state[m.name].module
+        if mod ~= nil and mod.draw_ui ~= nil then
+            any = true
+            imgui.separator()
+            local ok, err = pcall(mod.draw_ui)
+            if not ok then imgui.text("sao " .. m.name .. " draw error: " .. tostring(err)) end
+        end
     end
+    if not any then imgui.text("SAO modules not loaded yet (run install.ps1, then play)") end
 end)
