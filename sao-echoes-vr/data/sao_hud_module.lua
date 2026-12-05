@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 20
+local CONFIG_VERSION = 21
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,6 +28,12 @@ local defaults = {
     margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
+    -- Weapon / shield in the hands (UEVR object hook). Off until switched on in the overlay.
+    weapons = {
+        enabled = false,
+        right = { rot_x = 0.0, rot_y = 0.0, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- weapon, degrees / UE units
+        left  = { rot_x = 0.0, rot_y = 0.0, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- shield
+    },
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
     -- so the top row stays put in view while the bottom row ends up lower.
@@ -374,12 +380,93 @@ local function scan()
     end
 end
 
+-- ---------------------------------------------------------------------------
+-- Weapon in the right hand, shield in the left (UEVR object hook)
+-- ---------------------------------------------------------------------------
+local weapon_attached = {}   -- component address -> true
+local weapon_timer = 0.0
+local weapon_status = "off"
+local weapon_was_enabled = false
+local WEAPON_TARGETS = {
+    { suffix = ".WeaponSkeletalMeshComponent", hand = 1, key = "right" },
+    { suffix = ".ShieldSkeletalMeshComponent", hand = 0, key = "left" },
+}
+
+local function get_hook()
+    return UEVR_UObjectHook -- global static table registered by the UEVR Lua API
+end
+
+local function apply_hand_offsets(state, offsets)
+    local d2r = math.pi / 180.0
+    state:set_rotation_offset(Vector3f.new(offsets.rot_x * d2r, offsets.rot_y * d2r, offsets.rot_z * d2r))
+    state:set_location_offset(Vector3f.new(offsets.loc_x, offsets.loc_y, offsets.loc_z))
+end
+
+local weapon_dirty = false -- set when the offsets change in the overlay: re-apply to attached parts
+local function weapon_tick(delta)
+    local wc = config.weapons
+    if wc == nil or not wc.enabled then
+        if weapon_was_enabled then
+            weapon_was_enabled = false
+            local hook = get_hook()
+            if hook then pcall(function() hook.remove_all_motion_controller_states() end) end
+            weapon_attached = {}
+            weapon_status = "off"
+            log_line("[sao_weapon] disabled, hand attachments removed")
+        end
+        return
+    end
+    weapon_was_enabled = true
+    weapon_timer = weapon_timer + delta
+    if weapon_timer < 1.5 and not weapon_dirty then return end
+    weapon_timer = 0.0
+
+    local hook = get_hook()
+    if hook == nil then
+        weapon_status = "uobject_hook not available"
+        log_once("weapon_nohook", "[sao_weapon] uevr.params.sdk.uobject_hook is not available")
+        return
+    end
+    pcall(function() hook.activate() end)
+
+    local cls = uevr.api:find_uobject("Class /Script/Engine.SkeletalMeshComponent")
+    local objs = cls and cls:get_objects_matching(false) or {}
+    local count = 0
+    for _, obj in ipairs(objs) do
+        local full = obj:get_full_name()
+        if string.find(full, "PersistentLevel", 1, true) and not string.find(full, "Default__", 1, true) then
+            for _, target in ipairs(WEAPON_TARGETS) do
+                if string.sub(full, -#target.suffix) == target.suffix then
+                    local addr = obj:get_address()
+                    if weapon_dirty or not weapon_attached[addr] then
+                        local ok, err = pcall(function()
+                            local state = hook.get_or_add_motion_controller_state(obj)
+                            if state == nil then error("no motion controller state") end
+                            state:set_hand(target.hand)
+                            state:set_permanent(false)
+                            apply_hand_offsets(state, wc[target.key])
+                        end)
+                        if ok then
+                            weapon_attached[addr] = true
+                            log_line("[sao_weapon] attached " .. full .. " to hand " .. target.hand)
+                        else
+                            log_once("weapon_err_" .. addr, "[sao_weapon] attach failed for " .. full .. ": " .. tostring(err))
+                        end
+                    end
+                    if weapon_attached[addr] then count = count + 1 end
+                end
+            end
+        end
+    end
+    weapon_dirty = false
+    weapon_status = string.format("%d part(s) attached", count)
+end
 -- One-off research logging for the weapon-in-hand work: which objects are the player, the weapon,
 -- the shield. Runs a few times after the game starts; read the "[sao_discover]" lines in the log.
 local discover_runs, discover_timer = 0, 0.0
 local DISCOVER_WORDS = { "weapon", "sword", "shield", "blade", "rapier", "mace", "dagger", "sheath", "scabbard", "equip" }
 local function discover_player(delta)
-    if discover_runs >= 3 then return end
+    if discover_runs >= 4 then return end
     discover_timer = discover_timer + delta
     if discover_timer < (discover_runs == 0 and 25.0 or 90.0) then return end
     discover_timer = 0.0
@@ -392,20 +479,20 @@ local function discover_player(delta)
     log_line("[sao_discover] pawn: " .. tostring(okp and pawn and pawn:get_full_name()))
     local pawn_name = okp and pawn and pawn:get_full_name() or nil
 
-    for _, classname in ipairs({ "Class /Script/Engine.SkeletalMeshComponent", "Class /Script/Engine.StaticMeshComponent" }) do
+    for _, classname in ipairs({ "Class /Script/Engine.SkeletalMeshComponent", "Class /Script/Engine.StaticMeshComponent", "Class /Script/Engine.Actor" }) do
         local cls = uevr.api:find_uobject(classname)
         local objs = cls and cls:get_objects_matching(false) or {}
         local logged = 0
         for _, obj in ipairs(objs) do
             local full = obj:get_full_name()
-            if string.find(full, "/Engine/Transient", 1, true) then
+            if not string.find(full, "Default__", 1, true) then
                 local lower = string.lower(full)
                 local hit = false
                 for _, word in ipairs(DISCOVER_WORDS) do
                     if string.find(lower, word, 1, true) then hit = true break end
                 end
                 local pawn_owned = pawn_name ~= nil and string.find(full, (pawn_name:match("[%w_]+$") or "?"), 1, true)
-                if (hit or pawn_owned) and logged < 60 then
+                if (hit or pawn_owned) and logged < 80 then
                     logged = logged + 1
                     log_line("[sao_discover] " .. classname:match("%.(%w+)$") .. " " .. full)
                 end
@@ -418,6 +505,8 @@ local elapsed = 0.0
 local function tick(engine, delta)
     local okd, errd = pcall(discover_player, delta)
     if not okd then log_error("discover_player", errd) end
+    local okw, errw = pcall(weapon_tick, delta)
+    if not okw then log_error("weapon_tick", errw) end
     elapsed = elapsed + delta
     if elapsed < SCAN_INTERVAL then return end
     elapsed = 0.0
@@ -432,6 +521,19 @@ end
 -- ---------------------------------------------------------------------------
 local function draw_ui()
     imgui.text("SAO Echoes of Aincrad - HUD layout")
+    imgui.separator()
+    imgui.text("Weapon / shield in hands")
+    local w_changed, w_value = imgui.checkbox("Attach weapon (right) and shield (left) to the controllers", config.weapons.enabled)
+    if w_changed then config.weapons.enabled = w_value; save_config() end
+    imgui.text("Status: " .. weapon_status)
+    for _, hand in ipairs({ { "right", "Weapon" }, { "left", "Shield" } }) do
+        local o = config.weapons[hand[1]]
+        for _, f in ipairs({ { "rot_x", "rot X", -180, 180 }, { "rot_y", "rot Y", -180, 180 }, { "rot_z", "rot Z", -180, 180 }, { "loc_x", "move X", -30, 30 }, { "loc_y", "move Y", -30, 30 }, { "loc_z", "move Z", -30, 30 } }) do
+            local c, v = imgui.slider_float(hand[2] .. " " .. f[2] .. "##w_" .. hand[1] .. f[1], o[f[1]], f[3], f[4])
+            if c then o[f[1]] = v; weapon_dirty = true; save_config() end
+        end
+    end
+    imgui.separator()
 
     local x_changed, x_value = imgui.slider_float("Side margin (all HUD)", config.margin_x, 0.0, 0.25)
     if x_changed then
