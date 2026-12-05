@@ -47,6 +47,7 @@ local defaults = {
     sprint_after = 0.35,
     -- First person camera: the VR camera sits at the hero's eyes all the time, cutscenes included.
     fp_lock = true,
+    fp_pin = true,               -- primary: pin the view to the head in UEVR's stereo view hook (fallback: camera offsets)
     fp_eye_forward = 12.0,       -- cm in front of the head bone (so the hero's own head is behind the camera)
     fp_eye_up = 6.0,             -- cm above the head bone
     fp_cutscene_yaw = true,      -- while the game looks through another camera (cutscenes / talk), keep the view direction steady
@@ -406,8 +407,81 @@ local function fp_off()
     yaw_release()
 end
 
+-- PRIMARY first person path: UEVR's on_early_calculate_stereo_view_offset hands us the game camera
+-- position / rotation of THIS frame before UEVR adds VR_Camera*Offset and the HMD pose. We replace them
+-- with the hero's eyes, so cutscene / talk cameras and hard cuts never reach the VR view (no lag, no flash).
+-- Yaw: the game's own camera yaw in normal play (stick turning keeps working), frozen at the last
+-- gameplay yaw while another camera is in use. Pitch / roll 0 (HMD only; VR_DecoupledPitch stays true).
+-- UEVR callbacks cannot be removed, so the callback is registered ONCE per game session (guarded by a
+-- global) and only calls _G.SAO_CAM_PIN_FN, which each (re)loaded version of this module replaces.
+local pin = { last = nil, last_t = -10.0, ok_t = -10.0, frozen_yaw = nil, errors = 0, off = false, logged = false }
+local function pin_sample(position, rotation)
+    local pawn = uevr.api:get_local_pawn(0)
+    local loc = nil
+    if pawn ~= nil and UEVR_UObjectHook.exists(pawn) then
+        local mesh = pawn.Mesh
+        if mesh ~= nil and UEVR_UObjectHook.exists(mesh) then
+            loc = mesh:call("GetSocketLocation", "head")
+            if loc ~= nil and loc.x == 0.0 and loc.y == 0.0 and loc.z == 0.0 then loc = nil end
+        end
+    end
+    local now = os.clock()
+    if loc ~= nil then
+        pin.last = { x = loc.x, y = loc.y, z = loc.z }; pin.last_t = now
+    elseif pin.last == nil or (now - pin.last_t) > 2.0 then
+        return false                                   -- nothing good to show: leave the game camera
+    end
+    local yaw = rotation.y
+    if gate.view_other then
+        pin.frozen_yaw = pin.frozen_yaw or yaw
+        yaw = pin.frozen_yaw
+    else
+        pin.frozen_yaw = nil
+    end
+    local r = math.rad(yaw)
+    local c, s = math.cos(r), math.sin(r)
+    position.x = pin.last.x + c * config.fp_eye_forward
+    position.y = pin.last.y + s * config.fp_eye_forward
+    position.z = pin.last.z + config.fp_eye_up
+    rotation.x, rotation.y, rotation.z = 0.0, yaw, 0.0
+    return true
+end
+_G.SAO_CAM_PIN_FN = function(position, rotation)
+    if pin.off or not config.fp_lock or not config.fp_pin then return end
+    local ok, res = pcall(pin_sample, position, rotation)
+    if not ok then
+        pin.errors = pin.errors + 1
+        log_line("[sao_motion] camera pin error " .. pin.errors .. ": " .. tostring(res))
+        if pin.errors >= 5 then
+            pin.off = true
+            log_line("[sao_motion] camera pin switched OFF after 5 errors - using the camera offset fallback")
+        end
+    elseif res then
+        pin.ok_t = os.clock()
+        if not pin.logged then pin.logged = true; debug_log("first person: camera pinned to the hero's head (stereo view hook)") end
+    end
+end
+if rawget(_G, "SAO_CAM_PIN_REGISTERED") ~= true then
+    local ok, err = pcall(function()
+        local reg = uevr.sdk.callbacks.on_early_calculate_stereo_view_offset
+        if reg == nil then error("callback not available in this UEVR build") end
+        reg(function(device, view_index, world_to_meters, position, rotation, is_double)
+            local fn = rawget(_G, "SAO_CAM_PIN_FN")
+            if fn then fn(position, rotation) end
+        end)
+    end)
+    _G.SAO_CAM_PIN_REGISTERED = ok
+    log_line("[sao_motion] stereo view hook " .. (ok and "registered" or ("NOT available: " .. tostring(err) .. " - using camera offsets")))
+end
+local function pin_active() return config.fp_pin and not pin.off and (os.clock() - pin.ok_t) < 0.5 end
+
 local function fp_tick()
     if not config.fp_lock then fp_off(); fp_status = "off"; return end
+    if pin_active() then
+        fp_off()                                       -- offsets / rotation offset stay neutral while the pin works
+        fp_status = gate.view_other and "pinned to the head, cutscene camera ignored" or "pinned to the hero's head"
+        return
+    end
     local pc = uevr.api:get_player_controller(0)
     local pawn = pc and pc:K2_GetPawn() or nil
     local cam = pc and pc.PlayerCameraManager or nil
@@ -691,7 +765,8 @@ local function draw_ui()
     end
     imgui.text("Camera: " .. fp_status)
     toggle("First person camera at the hero's eyes (also in cutscenes) - untick only in an emergency", "fp_lock")
-    toggle("Cutscenes: keep my view direction steady", "fp_cutscene_yaw")
+    toggle("Pin the view to the head in the stereo hook (best; untick = offset fallback)", "fp_pin")
+    toggle("Fallback only: cutscenes keep my view direction steady", "fp_cutscene_yaw")
     if imgui.button("Cutscene camera turns the wrong way: flip") then
         config.fp_yaw_sign = -(config.fp_yaw_sign or 1); save_config(); yaw_release()
     end
