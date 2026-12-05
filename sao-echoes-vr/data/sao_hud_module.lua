@@ -725,6 +725,29 @@ local function fresh(name)
     return s
 end
 
+-- While a trigger is held its guide must be drawn even if the game has collapsed / hidden it (out of combat,
+-- HUD auto-hide): force it visible, and give the game its own visibility back when the trigger is let go.
+local forced_vis = {}   -- "skills" / "consumables" -> { o = widget, v = the game's visibility }
+local function force_shown(key, o, on)
+    local f = forced_vis[key]
+    if on then
+        if o and visible(o) == false then
+            if f == nil or f.o ~= o then
+                local ok, v = pcall(function() return o:GetVisibility() end)
+                forced_vis[key] = { o = o, v = ok and v or 1 }
+            end
+            guide_call(o, "SetVisibility", 4)   -- SelfHitTestInvisible: drawn, no clicks
+        end
+    elseif f ~= nil then
+        forced_vis[key] = nil
+        -- only if it still shows our value (the game may have changed it meanwhile: keep the game's choice)
+        if valid(f.o) then
+            local ok, v = pcall(function() return f.o:GetVisibility() end)
+            if ok and v == 4 then guide_call(f.o, "SetVisibility", f.v) end
+        end
+    end
+end
+
 local last = { skill = nil, consume = nil, csel = -1, cass = false }
 local prompt_check = 0.0
 local function guides_tick(delta)
@@ -740,6 +763,7 @@ local function guides_tick(delta)
 
     -- sword skills (right trigger): the guide itself, then the three used circles in one row
     local fb = guide_base.skills
+    force_shown("skills", W.fguide, sk_on and fb ~= nil)
     if W.fguide and fb then
         guide_call(W.fguide, "SetRenderOpacity", sk_on and 1.0 or 0.0)
         if fb.dirty or sk_on ~= last.skill then
@@ -784,6 +808,7 @@ local function guides_tick(delta)
 
     -- consumables (left trigger): big in the middle, arrows for the hand directions, hovered = blue, change item = green
     local db = guide_base.consumables
+    force_shown("consumables", W.dguide, cs_on and db ~= nil)
     if W.dguide and db then
         guide_call(W.dguide, "SetRenderOpacity", cs_on and 1.0 or 0.0)
         if cs_on then

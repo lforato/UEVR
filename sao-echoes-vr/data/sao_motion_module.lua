@@ -323,6 +323,8 @@ local function tick_inner(delta)
                 local btn = (type(sm) == "table" and sm[n]) or config.skill_buttons[n]
                 event("skill", tostring(n) .. " (" .. kind .. ") -> shift + " .. tostring(btn))
                 press(btn)
+                press("LT")   -- keep the shift down with the skill button, even if the trigger is let go right away
+                              -- (otherwise the game sees the bare button = a normal attack)
             elseif grip_ready then
                 -- Crush Attack: grip held until the buzz, then a swing = heavy button held for the charge, then released
                 if config.inject_input then holds[config.buttons.heavy] = os.clock() + config.crush_charge end
@@ -737,8 +739,16 @@ local function xinput_inner(state)
     end
 end
 
+-- Only the pad UEVR drives (the lowest user index the game polls, like UEVR's own VR mod). The game may also
+-- poll pads 1-3 (empty states): running the edge-triggered logic on those would see every held button
+-- "released" each frame (stray item uses, X taps, R3 double clicks = map).
+local xinput_index = nil
 local function xinput(retval, user_index, state)
     if state == nil or state.Gamepad == nil then return end
+    if type(user_index) == "number" then
+        if xinput_index == nil or user_index < xinput_index then xinput_index = user_index end
+        if user_index ~= xinput_index then return end
+    end
     guarded("xinput", xinput_inner, state)
 end
 
