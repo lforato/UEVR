@@ -614,6 +614,11 @@ end
 
 -- which skill slots are in use: the first three whose skill image is not collapsed (checked once per scan)
 local function rebuild_skill_slots()
+    -- The game only shows the skill icons of the shift layer while the right trigger is held; outside that the
+    -- check sees "1 slot" and the skill buttons flip between layers (skill 3 landed on A or Y at random).
+    -- So after the first pass, only re-read the equipped slots while the skills guide is up.
+    local st = rawget(_G, "SAO_SKILL")
+    if #skill_order > 0 and not (type(st) == "table" and st.active == true) then return end
     local equipped, report = {}, {}
     for _, nm in ipairs(SLOT_ORDER) do
         local img = child(W.sk[nm], "SkillIconImage")

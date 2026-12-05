@@ -512,10 +512,11 @@ local function read_head(pawn)
             return a, b, c, n
         end)
         if not ok then cam_log("head_err", 5.0, "head socket read failed: " .. tostring(x) .. " (using the actor location)")
-        elseif x ~= nil and not (x == 0.0 and y == 0.0 and z == 0.0) then return x, y, z, name end
+        elseif x ~= nil and (math.abs(x) + math.abs(y)) > 1.0 then return x, y, z, name end
     end
     local x, y, z = vec3(pawn:call("K2_GetActorLocation"))
-    if x ~= nil and not (x == 0.0 and y == 0.0 and z == 0.0) then return x, y, z + 70.0, "actor + 70 cm" end
+    -- an actor still at the world origin = the level is loading: not a real position (would pin the view to 0,0)
+    if x ~= nil and (math.abs(x) + math.abs(y)) > 1.0 then return x, y, z + 70.0, "actor + 70 cm" end
     return nil
 end
 
@@ -542,6 +543,19 @@ local function pin_sample()
     local x, y, z, src = nil, nil, nil, nil
     local pawn = uevr.api:get_local_pawn(0)
     if pawn ~= nil and UEVR_UObjectHook.exists(pawn) then x, y, z, src = read_head(pawn) end
+    -- In a cutscene the hero plays animations (kneeling, falling, leaning) and the head bone swings with them:
+    -- following it makes the view lurch. Keep the standing eye position instead: capsule location + the
+    -- eye offset measured during normal play. The view still stays on the hero (and follows root motion).
+    if x ~= nil then
+        local okA, ax, ay, az = pcall(function() return vec3(pawn:call("K2_GetActorLocation")) end)
+        if okA and ax ~= nil and (math.abs(ax) + math.abs(ay)) > 1.0 then
+            if not pin.cutscene then
+                pin.eye = { x = x - ax, y = y - ay, z = z - az }
+            elseif pin.eye then
+                x, y, z, src = ax + pin.eye.x, ay + pin.eye.y, az + pin.eye.z, "actor + standing eye offset (cutscene)"
+            end
+        end
+    end
     local status
     if x == nil then
         status = "unreadable, holding last good"
