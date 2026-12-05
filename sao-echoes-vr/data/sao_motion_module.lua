@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 27
+local CONFIG_VERSION = 28
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -24,9 +24,9 @@ local defaults = {
     haptics = true,
     debug_log = true,
     belt_gesture = false,        -- reaching to the hip for a belt slot (off: the Y-button selector replaces it)
-    consume_show = 0.15,         -- seconds the LEFT TRIGGER must be held before the selector appears (a shorter tap = recovery crystal)
-    consume_assign = 1.2,        -- seconds the hand stays on one slot to open that slot's "change item" (long press)
-    consume_flick = 0.6,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
+    consume_show = 0.06,         -- seconds the LEFT TRIGGER must be held before the selector appears (a shorter tap = recovery crystal)
+    consume_assign = 2.0,        -- seconds the stick stays pushed on one slot to open that slot's "change item" (long press)
+    consume_flick = 0.5,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
     skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (stab forward)
     crush_hold = 0.35,           -- seconds the right grip must be held before a swing becomes a Crush Attack
     crush_charge = 0.6,          -- seconds the heavy button is held down by the swing (the charge), then released
@@ -602,17 +602,16 @@ local function xinput(retval, user_index, state)
         end
         if lt_now then
             con_active = (now - y_since) >= config.consume_show
+            -- the stick is read from the very first frame, so a quick flick counts even before the menu is up
             local sel = con_sel
             local deflected = false
-            if con_active then
-                local sx, sy = pad.sThumbLX / 32767.0, pad.sThumbLY / 32767.0
-                if math.max(math.abs(sx), math.abs(sy)) >= config.consume_flick then
-                    deflected = true
-                    if math.abs(sx) >= math.abs(sy) then sel = (sx < 0) and 1 or 3
-                    else sel = (sy > 0) and 2 or 4 end
-                end
-                pad.sThumbLX, pad.sThumbLY = 0, 0               -- the stick selects, it does not walk
+            local sx, sy = pad.sThumbLX / 32767.0, pad.sThumbLY / 32767.0
+            if math.max(math.abs(sx), math.abs(sy)) >= config.consume_flick then
+                deflected = true
+                if math.abs(sx) >= math.abs(sy) then sel = (sx < 0) and 1 or 3
+                else sel = (sy > 0) and 2 or 4 end
             end
+            if con_active or deflected then pad.sThumbLX, pad.sThumbLY = 0, 0 end   -- the stick selects, it does not walk
             if sel ~= con_sel then
                 con_sel = sel; con_dwell = now; con_assigned = false
                 if sel then haptic("left", 0.05, 0.4) end
@@ -625,17 +624,17 @@ local function xinput(retval, user_index, state)
                 haptic("left", 0.25, 0.9)
             end
         elseif lt_prev then
-            if not con_active then
-                holds[config.buttons.item] = now + 0.18
-                event("crystal")
-            elseif con_sel and not con_assigned then
+            -- let go of the trigger: use whatever the stick last pointed at (a flick is enough, no need to hold it)
+            if con_sel and not con_assigned then
                 holds[slot_btn[con_sel]] = now + 0.18          -- held ~0.18 s so the game surely sees it
-                event("consume", tostring(con_sel))
+                event(con_sel == 4 and "crystal" or "consume", tostring(con_sel))
                 haptic("left", 0.15, 0.8)
+            elseif not con_sel and not con_active then
+                holds[config.buttons.item] = now + 0.18          -- quick tap = recovery crystal
+                event("crystal", "tap")
             end
             con_active, con_sel, con_assigned = false, nil, false
-        end
-        lt_prev = lt_now
+        end        lt_prev = lt_now
     else
         con_active, con_sel, lt_prev = false, nil, false
     end    for name, until_t in pairs(holds) do
@@ -718,7 +717,7 @@ local function draw_ui()
     slider("Swing cooldown (s)", "swing_cooldown", 0.1, 1.0)
     imgui.text(string.format("Selector: %s", tostring(con_sel)))
     slider("Selector: seconds the left trigger is held before it appears", "consume_show", 0.05, 0.6)
-    slider("Selector: seconds on a slot to change its item", "consume_assign", 0.6, 3.0)
+    slider("Selector: seconds the stick stays pushed to change that slot's item", "consume_assign", 0.6, 4.0)
     slider("Selector: how far to push the left stick (0..1)", "consume_flick", 0.3, 0.95)
     slider("Mouth radius (m)", "mouth_radius", 0.05, 0.30)
     slider("Mouth hold time (s)", "mouth_hold", 0.1, 2.0)

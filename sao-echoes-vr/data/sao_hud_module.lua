@@ -647,6 +647,7 @@ local function consume_visual()
         elapsed = SCAN_INTERVAL
         if not active then for n = 1, 4 do tint_circle(n, 1.0, 1.0, 1.0) end end
     end
+    if active then elapsed = math.max(elapsed, SCAN_INTERVAL - 0.15) end   -- keep re-asserting the show / position while it is open
     if active and (sel ~= consume_prev_sel or assigned ~= consume_prev_assigned) then
         consume_prev_sel, consume_prev_assigned = sel, assigned
         for n = 1, 4 do
