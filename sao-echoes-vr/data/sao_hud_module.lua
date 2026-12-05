@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 17
+local CONFIG_VERSION = 19
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,24 +28,22 @@ local defaults = {
     margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
-    -- Resize the game window via r.SetRes (e.g. "1440x1440w" = square, windowed). "" = leave alone.
-    force_resolution = "",
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
     -- so the top row stays put in view while the bottom row ends up lower.
-    apply_uevr_settings = true,  -- true = force the uevr_settings values below on every load
-    quad_drop = 0.0, -- whole-image raise/lower in metres (negative = raise); 0 = off
+    apply_uevr_settings = false, -- true = force the uevr_settings values below on every load
+    quad_drop = 0.0, -- OFF: lowering the whole HUD image did not give the wanted result (see git history)
     -- The top row can only be raised back this many UI pixels before it leaves the top of the image
     -- (it only has about 46px of native margin + the general margin). Past that it drops a little in view.
     comp_cap_px = 100,
     -- UEVR overlay options applied each time the script loads (UEVR config key -> value).
     -- These are the values tuned in the UEVR "Overlay Options" panel (Quad overlay).
     uevr_settings = {
-        UI_Distance = 2.292,
+        UI_Distance = 2.222,
         UI_X_Offset = -0.001,
         UI_Y_Offset = 0.0,
         UI_Size = 1.688,
-        UI_Framework_Distance = 1.750,
+        UI_Framework_Distance = 1.628,
         UI_Framework_Size = 2.0,
     },
     -- Direct children of WBP_Cockpit that must NOT be moved (world-anchored or full-screen effects).
@@ -60,9 +58,9 @@ local defaults = {
     -- fallback_ax / fallback_ay : anchor used if the slot anchor cannot be read (0..1)
     rules = {
         -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
-        { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.10, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        { name = "minimap",          nudge_px = -30, child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
         -- Health / stamina / soul gauges (top-left): mirror the minimap's distance from its edge.
-        { name = "player_gauges",    child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.10, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        { name = "player_gauges",    nudge_px = 30, child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
         { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
         -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
         -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
@@ -73,12 +71,12 @@ local defaults = {
         -- consumables next to them, which keeps the game's own arrangement.
         { name = "button_hints_right", child = "ButtonGuideRight", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.06, fixed_y = 0.09, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
         { name = "button_hints_left",  child = "ButtonGuideLeft",  extra_x = 0.0, extra_y = 0.0, fixed_x = 0.06,  fixed_y = 0.09, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, keep_vertical = true, enabled = true },
-        { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
-        { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "notifications",    nudge_px = 30, child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "system_notice",    nudge_px = 30, child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.03,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
         -- Character conversation windows sat too far right: shift them left (anchor unreadable, so fixed only).
-        { name = "dialogue_message", toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
-        { name = "dialogue_window",  toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_message", nudge_px = -30, toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_window",  nudge_px = -30, toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
     },
 }
 
@@ -217,7 +215,7 @@ end
 -- UEVR overlay options (UI distance, offsets, size). NOTE: set_mod_value is a plain function on the
 -- VR object, so it must be called with a DOT (a colon passes the object as the key and UEVR silently
 -- ignores the call). get_mod_value is a method, so it uses a colon.
-local y_offset_applied = true -- true on load: reset any stale UI_Y_Offset left in UEVR when quad_drop is 0
+local y_offset_applied = false
 local function set_uevr_value(key, value)
     local ok, err = pcall(function()
         uevr.params.vr.set_mod_value(key, string.format("%.3f", value))
@@ -255,8 +253,6 @@ do
         parts[#parts + 1] = key .. "=" .. (ok and tostring(v) or "?")
     end
     log_line("[sao_hud] current UEVR UI settings: " .. table.concat(parts, ", "))
-    local okw, rw, rh = pcall(function() return uevr.params.vr:get_ui_width(), uevr.params.vr:get_ui_height() end)
-    log_line("[sao_hud] real UI image size: " .. (okw and (tostring(rw) .. " x " .. tostring(rh)) or "unavailable (fallback 1920x1080 used)"))
 end
 
 apply_uevr_settings()
@@ -330,18 +326,14 @@ local function process_widget(widget, full, w, h)
 
     local dx, dy = inward_offset(cached.ax, cached.ay, mx, my, w, h)
     dx = dx + fx * w
+    if rule and rule.nudge_px then dx = dx + rule.nudge_px end -- extra fixed shift in UI pixels (+ right)
     dy = dy + fy * h
     -- Compensate the lowered HUD image: raise elements back up by how high they sit (1 - ay)
     local px_per_m = h / ((config.uevr_settings and config.uevr_settings.UI_Size) or 1.688)
-    local comp = math.min(math.max(config.quad_drop or 0, 0) * px_per_m, config.comp_cap_px or 100) -- only when lowering
+    local comp = math.min((config.quad_drop or 0) * px_per_m, config.comp_cap_px or 100)
     dy = dy - comp * (1.0 - cached.ay)
 
     if rule and rule.keep_vertical then dy = 0.0 end -- keep the game's own vertical position
-
-    -- Raise the element up. Capped near the top of the HUD image: it has only ~46 px of native margin above
-    -- these elements, and anything past the image edge is clipped (measured heights: minimap 256 px,
-    -- health pieces 35/75/108 px, which were too much).
-    if rule and rule.raise_px then dy = dy - rule.raise_px end
     apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
@@ -383,27 +375,7 @@ local function scan()
 end
 
 local elapsed = 0.0
--- Optional: resize the game window with the engine's r.SetRes command (e.g. "1440x1440w"), so the
--- game lays its HUD out for a taller frame. Sent once per value, after the game has been running a while.
-local applied_res = nil
-local res_wait = 0.0
-local function apply_force_resolution(delta)
-    local want = config and config.force_resolution
-    if type(want) ~= "string" or want == "" or want == applied_res then return end
-    res_wait = res_wait + delta
-    if res_wait < 15.0 then return end
-    local pc = uevr.api:get_player_controller(0)
-    local lib = uevr.api:find_uobject("Class /Script/Engine.KismetSystemLibrary")
-    local cdo = lib and lib:get_class_default_object()
-    if not (pc and cdo) then return end
-    cdo:ExecuteConsoleCommand(pc, "r.SetRes " .. want, pc)
-    applied_res = want
-    log_line("[sao_hud] sent console command: r.SetRes " .. want)
-end
-
 local function tick(engine, delta)
-    local okr, errr = pcall(apply_force_resolution, delta)
-    if not okr then log_error("force_resolution", errr) end
     elapsed = elapsed + delta
     if elapsed < SCAN_INTERVAL then return end
     elapsed = 0.0
@@ -431,7 +403,7 @@ local function draw_ui()
         save_config()
     end
 
-    local q_changed, q_value = imgui.slider_float("Lower whole HUD (metres, negative = raise)", config.quad_drop or 0.0, -0.6, 0.5)
+    local q_changed, q_value = imgui.slider_float("Lower whole HUD (metres)", config.quad_drop or 0.0, 0.0, 0.5)
     if q_changed then
         config.quad_drop = q_value
         apply_uevr_settings()
