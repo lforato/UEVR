@@ -66,6 +66,9 @@ local defaults = {
     fp_cut_roomscale_off = true, -- cutscenes: UEVR roomscale movement off (it moved the sequence-driven hero, which
                                  -- snapped back: leaning looked mirrored); the head offset moves the view instead
     fp_mirror_fix = false,       -- fallback: invert the sideways head offset during cutscenes
+    fp_cut_hold_yaw = true,      -- cutscenes: view yaw set ONCE from the hero's facing (re-set only on a hard cut)
+    fp_cut_aim_off = true,       -- cutscenes: UEVR 'aim modifies control rotation' off (head turn -> pawn -> view loop)
+    fp_turn_fix = false,         -- fallback: invert head TURNING in cutscenes
 }
 
 local config = defaults
@@ -749,6 +752,32 @@ local function recenter_standing()
         vr.set_standing_origin(o)
     end)
 end
+-- VR_AimModifyPlayerControlRotation off during cutscenes (same crash-safe flag mechanism)
+local aim = { off_by_us = false }
+do
+    if config.aim_restore then
+        pcall(function() vr.set_mod_value("VR_AimModifyPlayerControlRotation", "true") end)
+        config.aim_restore = nil; save_config()
+        log_line("[sao_motion] cam: aim control rotation restored ON (was left off by an interrupted cutscene)")
+    end
+end
+local function aim_cutscene(cut)
+    if cut and config.fp_cut_aim_off and not aim.off_by_us then
+        local cur = "?"
+        pcall(function() cur = tostring(vr:get_mod_value("VR_AimModifyPlayerControlRotation")) end)
+        if cur:find("true", 1, true) then
+            vr.set_mod_value("VR_AimModifyPlayerControlRotation", "false")
+            aim.off_by_us = true
+            config.aim_restore = true; save_config()
+            cam_log("aim_off", 0.5, "cutscene: UEVR aim-modifies-control-rotation OFF (head turn must not turn the hero)")
+        end
+    elseif (not cut or not config.fp_cut_aim_off) and aim.off_by_us then
+        vr.set_mod_value("VR_AimModifyPlayerControlRotation", "true")
+        aim.off_by_us = false
+        config.aim_restore = nil; save_config()
+        cam_log("aim_on", 0.5, "cutscene over: UEVR aim-modifies-control-rotation back ON")
+    end
+end
 local function roomscale_cutscene(cut)
     if cut and config.fp_cut_roomscale_off and not rs.off_by_us then
         local cur = "?"
@@ -781,6 +810,9 @@ local function head_sample(now)
     vr.get_rotation_offset(q)
     local x = rotate(q, hp.x - o.x, 0.0, hp.z - o.z)
     head.lat = x
+    local _, hr = read_pose(vr.get_hmd_index())
+    local fx, _, fz = rotate(hr, 0, 0, -1)
+    head.yaw = math.deg(math.atan(fx, -fz))        -- OpenXR: forward -z, right +x -> + = turned right
     if now - head.scale_t > 5.0 then
         head.scale_t = now
         local ws = 1.0
@@ -800,6 +832,7 @@ local function pin_sample()
     if pin.cutscene and not pin.was_cut then pin.trace = 20; pin.diag = nil end    -- log the first 20 samples of a cutscene
     pin.was_cut = pin.cutscene
     guarded("roomscale_cut", roomscale_cutscene, pin.cutscene)
+    guarded("aim_cut", aim_cutscene, pin.cutscene)
     guarded("head_sample", head_sample, now)
     -- yaw frozen / released (set by the callback, logged here: no file IO on the render thread)
     local frozen = pin.frozen_yaw ~= nil
@@ -874,6 +907,7 @@ local function pin_sample()
                 if now - c.t >= PIN_SETTLE then
                     cam_log("pin_tp", 1.0, string.format("pin head moved %.0f m and stayed there: accepted (%.0f %.0f %.0f, %s)", d / 100.0, x, y, z, src))
                     pin.x, pin.y, pin.z, pin.src, pin.cand = x, y, z, src, nil
+                    pin.yaw_resample = true                -- hard cut: take the hero's facing again
                     status = "teleport accepted"
                 else
                     status = string.format("jump %.1f m, holding", d / 100.0)
@@ -887,7 +921,15 @@ local function pin_sample()
         end
     end
     -- cutscene view yaw: the shown hero's facing, followed at most 90 deg/s (the world never spins)
-    if pin.cutscene and hero.yaw ~= nil then
+    if pin.cutscene and config.fp_cut_hold_yaw then
+        -- set ONCE from the hero's facing (no following: the player's own head turn can reach the hero's yaw
+        -- through UEVR's aim / control rotation, which fed back into the view = turning felt mirrored)
+        if pin.view_yaw == nil or pin.yaw_resample then
+            pin.yaw_resample = false
+            pin.view_yaw = hero.yaw or pin.out_yaw
+            cam_log("view_yaw", 0.5, string.format("cutscene: view yaw HELD at %.0f deg (%s)", pin.view_yaw, hero.yaw and "hero facing" or "last view yaw"))
+        end
+    elseif pin.cutscene and hero.yaw ~= nil then
         local dt = math.min(0.1, math.max(0.0, now - (pin.yaw_t or now)))
         if pin.view_yaw == nil then
             pin.view_yaw = pin.out_yaw
@@ -908,6 +950,33 @@ local function pin_sample()
         log_line(string.format("[sao_motion] cam: cutscene pin sample %d: head %s %s | held %.0f %.0f %.0f | camera out %.0f %.0f %.0f yaw %.1f (game yaw %.1f) | %s",
             20 - pin.trace, x and string.format("%.0f %.0f %.0f", x, y, z) or "-", tostring(src), pin.x, pin.y, pin.z,
             pin.out_x, pin.out_y, pin.out_z, pin.out_yaw, pin.in_yaw, status))
+    end
+    -- 'cutscene head turning' diagnostic: HMD yaw vs the yaw we wrote vs the final view yaw after UEVR
+    if pin.cutscene and head.yaw ~= nil then
+        if pin.turn == nil then
+            pin.turn = { h0 = head.yaw, f0 = pin.post_yaw, w0 = pin.out_yaw, last = 0.0 }
+            pin.hmd_yaw0 = head.yaw
+        else
+            local function wrap(a) return (a + 540.0) % 360.0 - 180.0 end
+            if pin.turn.f0 == nil then pin.turn.f0 = pin.post_yaw end
+            local h = wrap(head.yaw - pin.turn.h0)
+            pin.hmd_dyaw = h
+            if pin.turn.pending == nil and math.abs(wrap(h - pin.turn.last)) > 20.0 then
+                pin.turn.pending = now + 0.1                                       -- let a few frames render first
+            end
+            if pin.turn.pending ~= nil and now >= pin.turn.pending and pin.turn.f0 ~= nil and pin.post_yaw ~= nil then
+                pin.turn.pending = nil
+                pin.turn.last = h
+                local fin = wrap(pin.post_yaw - pin.turn.f0)                       -- whole final view
+                local w = wrap(pin.out_yaw - pin.turn.w0)                          -- what we wrote
+                local f = wrap((pin.post_yaw - pin.out_yaw) - (pin.turn.f0 - pin.turn.w0))   -- UEVR's head part
+                cam_log("turn_diag", 0.3, string.format("cutscene: hmd turned %s %.0f deg -> head part of the view turned %s %.0f deg (final view %+.0f deg, we wrote %+.0f deg)%s",
+                    h > 0 and "RIGHT" or "LEFT", math.abs(h), f > 0 and "RIGHT" or "LEFT", math.abs(f), fin, w,
+                    ((h > 0) ~= (f > 0) or (h > 0) ~= (fin > 0)) and "  <- INVERTED" or ""))
+            end
+        end
+    elseif not pin.cutscene then
+        pin.turn, pin.hmd_dyaw = nil, nil
     end
     -- 'cutscene head movement' diagnostic: once per cutscene, when the head has moved 10 cm sideways
     if pin.cutscene and pin.have then
@@ -935,7 +1004,10 @@ local function pin_apply(position, rotation)
     pin.in_yaw = yaw
     if pin.cutscene then
         pin.frozen_yaw = pin.frozen_yaw or yaw
-        yaw = pin.view_yaw or pin.frozen_yaw         -- the shown hero's facing (rate limited), else held
+        yaw = pin.view_yaw or pin.frozen_yaw         -- the shown hero's facing (held / rate limited), else held
+        if config.fp_turn_fix and finite(pin.hmd_dyaw) then
+            yaw = yaw + 2.0 * pin.hmd_dyaw            -- mirrored turning (final = base - h) becomes base + h
+        end
         if not finite(yaw) then return false end
     else
         pin.frozen_yaw = nil
@@ -984,6 +1056,22 @@ if rawget(_G, "SAO_CAM_PIN_REGISTERED") ~= true then
     end)
     _G.SAO_CAM_PIN_REGISTERED = ok
     log_line("[sao_motion] stereo view hook " .. (ok and "registered" or ("NOT available: " .. tostring(err) .. " - using camera offsets")))
+end
+_G.SAO_CAM_POST_FN = function(rotation)
+    local y = rotation.y
+    if type(y) == "number" and y == y then pin.post_yaw = y end   -- final view yaw after UEVR (diagnostic only)
+end
+if rawget(_G, "SAO_CAM_POST_REGISTERED") ~= true then
+    local ok, err = pcall(function()
+        local reg = uevr.sdk.callbacks.on_post_calculate_stereo_view_offset
+        if reg == nil then error("not available") end
+        reg(function(device, view_index, world_to_meters, position, rotation, is_double)
+            local fn = rawget(_G, "SAO_CAM_POST_FN")
+            if fn then pcall(fn, rotation) end
+        end)
+    end)
+    _G.SAO_CAM_POST_REGISTERED = ok
+    log_line("[sao_motion] post stereo view hook " .. (ok and "registered (turn diagnostic)" or ("NOT available: " .. tostring(err))))
 end
 local function pin_active() return pin_enabled() and (os.clock() - pin.ok_t) < 0.5 end
 
@@ -1335,6 +1423,9 @@ local function draw_ui()
     toggle("Fallback only: cutscenes keep my view direction steady", "fp_cutscene_yaw")
     toggle("Cutscenes: switch UEVR roomscale movement off (fixes mirrored head movement)", "fp_cut_roomscale_off")
     toggle("Mirror fix: invert sideways head movement in cutscenes (only if it still feels swapped)", "fp_mirror_fix")
+    toggle("Hold view yaw in cutscenes (set once from the hero's facing)", "fp_cut_hold_yaw")
+    toggle("Cutscenes: UEVR aim does not turn the hero (aim-modifies-control-rotation off)", "fp_cut_aim_off")
+    toggle("Turn fix (invert turning in cutscenes) - only if turning still feels swapped", "fp_turn_fix")
     if imgui.button("Cutscene camera turns the wrong way: flip") then
         config.fp_yaw_sign = -(config.fp_yaw_sign or 1); save_config(); yaw_release()
     end
