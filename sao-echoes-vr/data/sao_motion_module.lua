@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 32
+local CONFIG_VERSION = 33
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -37,7 +37,7 @@ local defaults = {
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
     consume_button = true,       -- LEFT TRIGGER = consumables selector (tap = recovery crystal)
     drink_gesture = false,       -- hand-at-mouth drinking (off: it fired by accident)
-    cutscene_2d = true,          -- cutscenes play on a flat 2D screen in the game's own third-person camera (UEVR 2D screen mode)
+    cutscene_2d = false,         -- OFF: cutscenes stay in VR (third person through the game's camera). true = flat 2D screen (UEVR 2D screen mode)
     fp_lock = false,             -- keep the camera in first person (calibrate first, see overlay)
     fp_calibrated = false,
     fp_speed = 8.0,
@@ -65,7 +65,7 @@ local defaults = {
     -- Gamepad button for each action (A B X Y LB RB LT RT DPAD_UP DPAD_DOWN DPAD_LEFT DPAD_RIGHT L3 R3)
     -- Game defaults (gamepad, from the Echoes of Aincrad control list): light RB, heavy RT, guard LB,
     -- dodge X (confirmed in game), sprint L3, belt slots D-pad Left/Up/Right, recovery crystal D-pad Down.
-    buttons = { light = "RB", heavy = "RT", item = "DPAD_DOWN", guard = "LB", belt = "", map = "BACK", pickup = "B", door = "X", dodge = "X", sprint = "L3",
+    buttons = { light = "RB", heavy = "RT", item = "DPAD_DOWN", guard = "LB", belt = "", map = "BACK", pickup = "B", door = "X", checkpoint = "A", dodge = "X", sprint = "L3",
                 slot_left = "DPAD_LEFT", slot_mid = "DPAD_UP", slot_right = "DPAD_RIGHT" },
     dodge_speed = 1.3,        -- m/s sideways/back head movement (leaning / stepping) that counts as a dodge
     dodge_cooldown = 0.6,
@@ -163,7 +163,7 @@ local rh_lat = 0.0                              -- right hand sideways of the he
 local lh_lat, lh_up = 0.0, 0.0                  -- LEFT hand: sideways of the head / height relative to the head (m)
 local con_ox, con_oy = 0.0, 0.0                 -- where the left hand was when Y went down
 local y_prev, y_since, lt_prev = false, 0.0, false
-local x_prev, x_since, x_sent = false, 0.0, false
+local x_prev, x_since, x_sent, x_button = false, 0.0, false, "X"
 local last_r3, r3_prev = -10.0, false
 local con_active, con_sel, con_dwell, con_assigned = false, nil, 0.0, false
 local holds = {}                                -- button name -> os.clock() until which it is held
@@ -215,6 +215,54 @@ local function face_view()
     pawn:K2_SetActorRotation({ Pitch = 0.0, Yaw = rot.Yaw, Roll = 0.0 }, false)
 end
 
+-- Which button does the interaction prompt on screen show? (items use X/B, doors X, checkpoints A in this game)
+-- Looks for a visible button glyph outside the permanent HUD guides. Only run once per X hold, never every frame.
+local GLYPH_KIND = { T_GamePad_XBox02 = "A", T_GamePad_XBox04 = "X", T_GamePad_XBox01 = "B" }
+local function widget_shown(o)
+    local w, depth = o, 0
+    while w ~= nil and depth < 12 do
+        local vis, op = nil, nil
+        pcall(function() vis = w:GetVisibility() end)
+        pcall(function() op = w:GetRenderOpacity() end)
+        if vis == 1 or vis == 2 then return false end
+        if op ~= nil and op < 0.05 then return false end
+        local parent = nil
+        pcall(function() parent = w:GetParent() end)
+        if parent == nil then pcall(function() parent = w:GetOuter() end) end
+        w = parent
+        depth = depth + 1
+        if w ~= nil then
+            local nm = ""
+            pcall(function() nm = w:get_full_name() end)
+            if string.find(nm, "WidgetTree", 1, true) == nil and string.find(nm, "WBP_", 1, true) == nil then break end
+        end
+    end
+    return true
+end
+local function detect_prompt_kind()
+    local found, logged = {}, 0
+    pcall(function()
+        local cls = uevr.api:find_uobject("Class /Script/UMG.Image")
+        for _, o in ipairs(cls and cls:get_objects_matching(false) or {}) do
+            local full = o:get_full_name()
+            if string.find(full, "/Engine/Transient", 1, true)
+                and not string.find(full, "FaceButtonGuide", 1, true) and not string.find(full, "DPadGuide", 1, true)
+                and not string.find(full, "ButtonGuide", 1, true) and not string.find(full, "Tutorial", 1, true)
+                and not string.find(full, "KeyAssignDetail", 1, true) and not string.find(full, "ShiftGuide", 1, true) then
+                local tex = nil
+                pcall(function() tex = o.Brush.ResourceObject:get_full_name():match("%.([%w_]+)$") end)
+                local kind = tex and GLYPH_KIND[tex]
+                if kind and widget_shown(o) then
+                    found[kind] = true
+                    if logged < 6 then logged = logged + 1; debug_log("prompt glyph " .. kind .. " in " .. full:sub(-110)) end
+                end
+            end
+        end
+    end)
+    if found.A then return "A" end
+    if found.X then return "X" end
+    return nil
+end
 local failures, tripped = 0, false
 local function tick_inner(engine, delta)
     if not config.enabled or delta <= 0 then return end
@@ -506,7 +554,13 @@ end
 
 -- Shared flag for every module: the game is in a cutscene / not under the player's control
 local screen2d_on = false
+local screen2d_reset = false
 local function cutscene_probe(dt)
+    if not screen2d_reset then
+        screen2d_reset = true
+        -- make sure an earlier flat-screen switch did not stay on
+        pcall(function() vr.set_mod_value("VR_2DScreenMode", "false") end)
+    end
     local flag = false
     local ok = pcall(function()
         local pc = uevr.api:get_player_controller(0)
@@ -588,8 +642,14 @@ local function xinput(retval, user_index, state)
             local now_x = os.clock()
             if was_x and not x_prev then x_since, x_sent = now_x, false end
             if was_x and (now_x - x_since) >= config.x_hold then
-                if not x_sent then x_sent = true; event("interact", "X held: doors / talk / checkpoints") end
-                holds[config.buttons.door] = now_x + 0.1           -- stays down while the physical X is held (long-press prompts)
+                if not x_sent then
+                    x_sent = true
+                    -- look at the prompt on screen: checkpoints ask for A, doors / talking for X
+                    local kind = detect_prompt_kind()
+                    x_button = (kind == "A") and config.buttons.checkpoint or config.buttons.door
+                    event("interact", "X held: prompt " .. tostring(kind) .. " -> game " .. tostring(x_button))
+                end
+                holds[x_button] = now_x + 0.1                       -- stays down while the physical X is held (long-press prompts)
             end
             if (not was_x) and x_prev and not x_sent then
                 holds[config.buttons.pickup] = now_x + 0.2
@@ -725,7 +785,7 @@ local function draw_ui()
         imgui.text("Letting go of the grip without a swing does nothing.")
         imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then move the sword: up or down = skill 1,")
         imgui.text("sideways = skill 2, stab straight forward = skill 3. Trigger / grip alone do nothing else.")
-        imgui.text("Hold the LEFT GRIP = guard.  Lean or step fast = dodge.  X (left): tap = pick up / items, hold = doors / talk / checkpoints.")
+        imgui.text("Hold the LEFT GRIP = guard.  Lean or step fast = dodge.  X (left): tap = pick up / items, hold = doors / talk / checkpoints (it presses the button the prompt shows).")
         imgui.text("CONSUMABLES: hold the LEFT TRIGGER, flick the left stick left / up / right = item 1 / 2 / 3,")
         imgui.text("down = recovery crystal, let go of the trigger = use it. Tap the trigger = crystal.")
         imgui.text("Keep the stick pushed ~1 s = change that slot's item.")
@@ -753,7 +813,7 @@ local function draw_ui()
     toggle("Left trigger = consumables selector", "consume_button")
     toggle("Raising the left hand guards by itself", "guard_gesture")
     toggle("Hand-at-mouth drinking", "drink_gesture")
-    toggle("Cutscenes on a flat 2D screen (third person)", "cutscene_2d")
+    toggle("Cutscenes on a flat 2D screen instead of VR (not recommended)", "cutscene_2d")
     toggle("Haptics", "haptics")
     toggle("Log gestures", "debug_log")
     local function slider(label, key, lo, hi)
