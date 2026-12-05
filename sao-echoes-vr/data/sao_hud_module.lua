@@ -1,0 +1,404 @@
+-- SAO: Echoes of Aincrad - VR HUD layout (UEVR Lua plugin)
+-- Step 1: bring the on-screen UI toward the centre (the VR field of view is narrower than a monitor),
+-- WITHOUT shrinking it.
+--
+-- How it works (built from the game's real widget names):
+--   The in-game HUD is one live widget, WBP_Cockpit, whose direct children are the HUD pieces:
+--     FaceButtonGuide = attack / skill icons (bottom-right)
+--     DPadGuide       = consumables belt (bottom-left)
+--     Minimap, Information (pickup notices), SystemAnnounceBox, PurposeLogs, PlayerUnitGauge_*, ...
+--   Two layers of positioning, both applied with SetRenderTranslation:
+--     1. General margin: each child's canvas anchor is read (0 = left/top edge, 1 = right/bottom edge,
+--        0.5 = centre) and the child is pushed inward by margin_x / margin_y.
+--     2. Per-element rules: a fixed offset (fixed_x / fixed_y, fractions of the UI width / height,
+--        +x = right, +y = down) for elements that need to sit much closer to the middle.
+--   All offsets are tunable live from the UEVR overlay and are saved.
+--
+-- Only LIVE widgets (/Engine/Transient...) are touched. Template copies (/Game/...) are ignored.
+
+local CONFIG_FILE = "sao_hud_config.json"
+local LOG_FILE = "sao_widget_log.txt"
+local SCAN_INTERVAL = 0.5
+local CONFIG_VERSION = 5
+
+local defaults = {
+    config_version = CONFIG_VERSION,
+    -- General margin from each screen edge, as a fraction of the UI width / height.
+    margin_x = 0.08,
+    margin_y = 0.06,
+    -- Log every new live widget name once (turn off when not needed).
+    discovery = false,
+    -- UEVR overlay options applied each time the script loads (UEVR config key -> value).
+    -- These are the values tuned in the UEVR "Overlay Options" panel (Quad overlay).
+    uevr_settings = {
+        UI_Distance = 2.222,
+        UI_X_Offset = -0.001,
+        UI_Y_Offset = 0.0,
+        UI_Size = 1.688,
+        UI_Framework_Distance = 1.628,
+        UI_Framework_Size = 2.0,
+    },
+    -- Direct children of WBP_Cockpit that must NOT be moved (world-anchored or full-screen effects).
+    skip_children = {
+        "LockOnCursor", "DangerEffect", "FadeEffect", "BossDefeated", "SpectatorModeWidget",
+        "ChatShortcutWheel", "EmoteShortcutWheel", "WarpWheel",
+    },
+    -- child    : variable name of a direct child of WBP_Cockpit
+    -- toplevel : class name of a widget owned by the game instance (no _C suffix)
+    -- extra_x / extra_y : additional general margin for this element (fraction of UI size, inward)
+    -- fixed_x / fixed_y : fixed offset on top (fraction of UI size, +x right, +y down)
+    -- fallback_ax / fallback_ay : anchor used if the slot anchor cannot be read (0..1)
+    rules = {
+        -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
+        { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        -- Health / stamina / soul gauges (top-left): mirror the minimap's distance from its edge.
+        { name = "player_gauges",    child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
+        -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
+        -- corner so shrinking keeps the outer corner in place.
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.15,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
+        -- Character conversation windows sat too far right: shift them left (anchor unreadable, so fixed only).
+        { name = "dialogue_message", toplevel = "WBP_MessageWindow", extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+        { name = "dialogue_window",  toplevel = "WBP_DialogWindow",  extra_x = 0.0, extra_y = 0.0, fixed_x = -0.18, fixed_y = 0.0,  fallback_ax = 0.5, fallback_ay = 0.5, enabled = true },
+    },
+}
+
+local function read_text(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local text = f:read("*a")
+    f:close()
+    return text
+end
+
+local config = defaults
+local last_config_text = nil
+do
+    local loaded = json.load_file(CONFIG_FILE)
+    if loaded ~= nil and loaded.config_version == CONFIG_VERSION and loaded.rules ~= nil then
+        config = loaded
+    else
+        json.dump_file(CONFIG_FILE, defaults, 4) -- outdated or missing config: reset to new defaults
+    end
+    last_config_text = read_text(CONFIG_FILE)
+end
+
+local function save_config()
+    json.dump_file(CONFIG_FILE, config, 4)
+    last_config_text = read_text(CONFIG_FILE) -- our own write is not an external change
+end
+
+-- ---------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------
+local user_widget_class = uevr.api:find_uobject("Class /Script/UMG.UserWidget")
+local vector2d_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.Vector2D")
+local logged_once = {}
+local seen_names = {}
+local errors_logged = 0
+local anchor_cache = {} -- widget address -> { ax, ay, ok }
+local status = { scanned = 0, cockpit = 0, moved = 0, anchors_ok = 0, anchors_failed = 0, matches = {} }
+
+local function log_line(text)
+    local f = io.open(LOG_FILE, "a")
+    if f then
+        f:write(text .. "\n")
+        f:close()
+    end
+end
+
+local function log_once(key, text)
+    if not logged_once[key] then
+        logged_once[key] = true
+        log_line(text)
+    end
+end
+
+local function log_error(where, err)
+    if errors_logged < 5 then
+        errors_logged = errors_logged + 1
+        log_line("[sao_hud] ERROR " .. where .. ": " .. tostring(err))
+    end
+end
+
+local function ui_size()
+    local ok, w, h = pcall(function()
+        return uevr.params.vr:get_ui_width(), uevr.params.vr:get_ui_height()
+    end)
+    if ok and w and h and w > 0 and h > 0 then
+        return w, h
+    end
+    return 1920, 1080
+end
+
+local function make_vec2(x, y)
+    local v = StructObject.new(vector2d_struct)
+    v.X = x
+    v.Y = y
+    return v
+end
+
+local function set_translation(widget, x, y, what)
+    local ok, err = pcall(function()
+        widget:call("SetRenderTranslation", make_vec2(x, y))
+    end)
+    if not ok then log_error(what .. "/SetRenderTranslation", err) end
+    return ok
+end
+
+-- Read the canvas-slot anchor of a widget: returns ax, ay (0..1) or nil if unreadable.
+local function read_anchor(widget)
+    local ok, ax, ay = pcall(function()
+        local slot = widget.Slot
+        local layout = slot:GetLayout()
+        local anchors = layout.Anchors
+        local minx, miny = anchors.Minimum.X, anchors.Minimum.Y
+        local maxx, maxy = anchors.Maximum.X, anchors.Maximum.Y
+        return (minx + maxx) / 2.0, (miny + maxy) / 2.0
+    end)
+    if ok and type(ax) == "number" and type(ay) == "number" then
+        return ax, ay
+    end
+    return nil, nil
+end
+
+local function in_list(list, value)
+    for _, v in ipairs(list) do
+        if v == value then return true end
+    end
+    return false
+end
+
+local function find_rule(child, top)
+    for _, rule in ipairs(config.rules) do
+        if rule.enabled then
+            if child ~= nil then
+                if rule.child and rule.child == child then return rule end
+                if rule.child_prefix and string.sub(child, 1, #rule.child_prefix) == rule.child_prefix then return rule end
+                if rule.children and in_list(rule.children, child) then return rule end
+            end
+            if rule.toplevel and top ~= nil and rule.toplevel == top then return rule end
+        end
+    end
+    return nil
+end
+
+-- Optional per-element scale around a pivot (normalised 0..1 in the widget's own space)
+local function apply_scale(widget, rule, what)
+    if rule == nil or rule.scale == nil then return end
+    local s = rule.scale
+    local ok, err = pcall(function()
+        widget:call("SetRenderTransformPivot", make_vec2(rule.pivot_x or 0.5, rule.pivot_y or 0.5))
+        widget:call("SetRenderScale", make_vec2(s, s))
+    end)
+    if not ok then log_error(what .. "/scale", err) end
+end
+
+-- Apply the UEVR overlay options (distance, size, offsets) from the config
+local function apply_uevr_settings()
+    if config.uevr_settings == nil then return end
+    for key, value in pairs(config.uevr_settings) do
+        local ok, err = pcall(function()
+            uevr.params.vr:set_mod_value(key, string.format("%.3f", value))
+        end)
+        if not ok then log_error("set_mod_value " .. key, err) end
+    end
+end
+apply_uevr_settings()
+
+-- Pick up edits made to the config file from outside (e.g. tuned by hand), without a restart
+local function reload_config_if_changed()
+    local text = read_text(CONFIG_FILE)
+    if text == nil or text == last_config_text then return end
+    last_config_text = text
+    local loaded = json.load_file(CONFIG_FILE)
+    if loaded ~= nil and loaded.config_version == CONFIG_VERSION and loaded.rules ~= nil then
+        config = loaded
+        apply_uevr_settings()
+        log_line("[sao_hud] config reloaded from disk")
+    end
+end
+
+-- Offset toward the centre for an element anchored at (ax, ay)
+local function inward_offset(ax, ay, mx, my, w, h)
+    return (0.5 - ax) * 2.0 * mx * w, (0.5 - ay) * 2.0 * my * h
+end
+
+-- ---------------------------------------------------------------------------
+-- Main scan
+-- ---------------------------------------------------------------------------
+local function process_widget(widget, full, w, h)
+    -- direct child of the live cockpit:  ...WBP_Cockpit_C_123.WidgetTree_456.<Child>
+    local child = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.([%w_]+)$")
+    -- class of the last path segment, e.g. ...BP_RODGameInstance_C_1.WBP_DialogWindow_C_2 -> WBP_DialogWindow
+    local top = full:match("%.([%w_]+)_C_%d+$")
+
+    if child ~= nil and in_list(config.skip_children, child) then return end
+
+    local rule = find_rule(child, top)
+    -- Only cockpit children get the general margin; other widgets move only if a rule targets them
+    if child == nil and rule == nil then return end
+    local name = child or top
+
+    -- Anchor: read from the canvas slot (cached), else rule fallback, else leave alone
+    local addr = widget:get_address()
+    local cached = anchor_cache[addr]
+    if cached == nil then
+        local ax, ay = nil, nil
+        if child ~= nil then ax, ay = read_anchor(widget) end
+        if ax ~= nil then
+            cached = { ax = ax, ay = ay, ok = true }
+            status.anchors_ok = status.anchors_ok + 1
+            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor (%.2f, %.2f) read from slot", name, ax, ay))
+        elseif rule then
+            cached = { ax = rule.fallback_ax or 0.5, ay = rule.fallback_ay or 0.5, ok = false }
+            status.anchors_failed = status.anchors_failed + 1
+            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor not read, using fallback (%.2f, %.2f)", name, cached.ax, cached.ay))
+        else
+            cached = { ax = 0.5, ay = 0.5, ok = false }
+            status.anchors_failed = status.anchors_failed + 1
+            log_once("anchor_" .. name, "[sao_hud] " .. name .. " anchor not read, left in place")
+        end
+        anchor_cache[addr] = cached
+    end
+
+    local mx, my = config.margin_x, config.margin_y
+    local fx, fy = 0.0, 0.0
+    if rule then
+        mx = mx + (rule.extra_x or 0)
+        my = my + (rule.extra_y or 0)
+        fx = rule.fixed_x or 0
+        fy = rule.fixed_y or 0
+    end
+    -- Widgets outside the cockpit canvas (dialogues) get no general margin, only their fixed offset
+    if child == nil then mx, my = 0.0, 0.0 end
+
+    local dx, dy = inward_offset(cached.ax, cached.ay, mx, my, w, h)
+    dx = dx + fx * w
+    dy = dy + fy * h
+
+    apply_scale(widget, rule, name)
+    if set_translation(widget, dx, dy, name) then
+        status.moved = status.moved + 1
+        if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
+        log_once("moved_" .. name, string.format("[sao_hud] %s shifted (%.1f, %.1f)", name, dx, dy))
+    end
+end
+
+local function scan()
+    if user_widget_class == nil or vector2d_struct == nil then return end
+    local widgets = user_widget_class:get_objects_matching(false)
+    if widgets == nil then return end
+
+    local w, h = ui_size()
+    status.scanned, status.cockpit, status.moved = 0, 0, 0
+    for k in pairs(status.matches) do status.matches[k] = 0 end
+
+    for _, widget in ipairs(widgets) do
+        local full = widget:get_full_name()
+
+        -- Live objects only (skip /Game/... templates)
+        if string.find(full, "/Engine/Transient", 1, true) then
+            status.scanned = status.scanned + 1
+
+            if config.discovery and not seen_names[full] then
+                seen_names[full] = true
+                log_line(full)
+            end
+
+            if full:match("BP_RODGameInstance_C_%d+%.WBP_Cockpit_C_%d+$") then
+                status.cockpit = status.cockpit + 1
+                log_once("cockpit", "[sao_hud] live cockpit found")
+            end
+
+            local ok, err = pcall(process_widget, widget, full, w, h)
+            if not ok then log_error("process_widget", err) end
+        end
+    end
+end
+
+local elapsed = 0.0
+local function tick(engine, delta)
+    elapsed = elapsed + delta
+    if elapsed < SCAN_INTERVAL then return end
+    elapsed = 0.0
+    local ok_cfg, err_cfg = pcall(reload_config_if_changed)
+    if not ok_cfg then log_error("reload_config", err_cfg) end
+    local ok, err = pcall(scan)
+    if not ok then log_error("scan", err) end
+end
+
+-- ---------------------------------------------------------------------------
+-- UEVR overlay: tune positions live and save them
+-- ---------------------------------------------------------------------------
+local function draw_ui()
+    imgui.text("SAO Echoes of Aincrad - HUD layout")
+
+    local x_changed, x_value = imgui.slider_float("Side margin (all HUD)", config.margin_x, 0.0, 0.25)
+    if x_changed then
+        config.margin_x = x_value
+        save_config()
+    end
+
+    local y_changed, y_value = imgui.slider_float("Top/bottom margin (all HUD)", config.margin_y, 0.0, 0.25)
+    if y_changed then
+        config.margin_y = y_value
+        save_config()
+    end
+
+    local d_changed, d_value = imgui.checkbox("Discovery logging", config.discovery)
+    if d_changed then
+        config.discovery = d_value
+        save_config()
+    end
+
+    imgui.separator()
+    imgui.text(string.format("Live widgets: %d   cockpit found: %d   pieces moved: %d",
+        status.scanned, status.cockpit, status.moved))
+    imgui.text(string.format("Anchors read: %d   not read (fallback): %d",
+        status.anchors_ok, status.anchors_failed))
+    if status.cockpit == 0 then
+        imgui.text("HUD not found yet - start playing (not just the menu).")
+    end
+
+    if imgui.collapsing_header("Tune each element (X: - left / + right, Y: - up / + down)") then
+        for _, rule in ipairs(config.rules) do
+            imgui.separator()
+            local e_changed, e_value = imgui.checkbox(
+                string.format("%s  (matched: %d)##en_%s", rule.name, status.matches[rule.name] or 0, rule.name),
+                rule.enabled)
+            if e_changed then
+                rule.enabled = e_value
+                save_config()
+            end
+
+            local fx_changed, fx_value = imgui.slider_float("X##x_" .. rule.name, rule.fixed_x or 0.0, -0.5, 0.5)
+            if fx_changed then
+                rule.fixed_x = fx_value
+                save_config()
+            end
+
+            local fy_changed, fy_value = imgui.slider_float("Y##y_" .. rule.name, rule.fixed_y or 0.0, -0.5, 0.5)
+            if fy_changed then
+                rule.fixed_y = fy_value
+                save_config()
+            end
+
+            if rule.scale ~= nil then
+                local sc_changed, sc_value = imgui.slider_float("Size##s_" .. rule.name, rule.scale, 0.4, 1.5)
+                if sc_changed then
+                    rule.scale = sc_value
+                    save_config()
+                end
+            end
+        end
+    end
+end
+
+-- The loader (scripts/sao_hud.lua) calls these; this module registers no callbacks itself.
+return { tick = tick, draw_ui = draw_ui }
