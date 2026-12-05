@@ -37,9 +37,9 @@ local defaults = {
     swing_cooldown = 0.5,        -- UNUSED (kept for old configs): swings re-arm by speed (rearm_ratio) + rearm_gap
     rearm_ratio = 0.6,           -- a new attack is armed once the hand slows below this part of swing_speed (or reverses)
     rearm_gap = 0.1,             -- ... and at least this many seconds after the last attack
-    attack_press = 0.15,
+    attack_press = 0.15,         -- seconds an attack button stays down (longer automatically when the game runs slow)
     eagerness = 1.2,             -- Attack eagerness: >1 = fires earlier (threshold / eagerness; acceleration onset too)
-    onset_accel = 45.0,          -- m/s^2: a hand already at 70% of the threshold and accelerating this hard fires now         -- seconds an attack button stays down (longer automatically when the game runs slow)
+    onset_accel = 45.0,          -- m/s^2: a hand already at 70% of the threshold and accelerating this hard fires now
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
     direction_amount = 0.7,
@@ -61,6 +61,9 @@ local defaults = {
     fp_eye_up = 6.0,             -- cm above the head bone
     fp_cutscene_yaw = true,      -- while the game looks through another camera (cutscenes / talk), keep the view direction steady
     fp_yaw_sign = 1,             -- flip (-1) if cutscene cameras turn your view the WRONG way twice as fast
+    fp_cut_roomscale_off = true, -- cutscenes: UEVR roomscale movement off (it moved the sequence-driven hero, which
+                                 -- snapped back: leaning looked mirrored); the head offset moves the view instead
+    fp_mirror_fix = false,       -- fallback: invert the sideways head offset during cutscenes
 }
 
 local config = defaults
@@ -717,6 +720,74 @@ local function find_shown_hero(pawn)
     return pick
 end
 
+-- ---- cutscenes and UEVR roomscale movement ----
+-- With VR_RoomscaleMovement on, UEVR moves the PAWN by the head offset every frame and recentres the standing
+-- origin (FFakeStereoRenderingHook::calculate_stereo_view_offset). In a cutscene the level sequence puts the
+-- pawn back on its track every tick, so a lean is undone one frame later and the visible motion is the
+-- snap-back the other way: head movement looks mirrored. During cutscenes roomscale is switched off (the view
+-- offset alone moves the head, relative to our pin) and restored afterwards with a recentre, so the head
+-- movement made during the cutscene is not pushed onto the hero.
+local rs = { off_by_us = false }
+do
+    local saved = rawget(_G, "SAO_ROOMSCALE_ORIG")      -- hot reload in the middle of a cutscene
+    if saved ~= nil then pcall(function() vr.set_mod_value("VR_RoomscaleMovement", saved) end); _G.SAO_ROOMSCALE_ORIG = nil end
+    -- the game closed / crashed during a cutscene: UEVR may have saved roomscale OFF; put it back
+    if config.rs_restore then
+        pcall(function() vr.set_mod_value("VR_RoomscaleMovement", "true") end)
+        config.rs_restore = nil; save_config()
+        log_line("[sao_motion] cam: roomscale movement restored ON (was left off by an interrupted cutscene)")
+    end
+end
+local function recenter_standing()
+    pcall(function()
+        local o = UEVR_Vector3f.new()
+        vr.get_standing_origin(o)
+        local hp = read_pose(vr.get_hmd_index())
+        o.x, o.z = hp.x, hp.z
+        vr.set_standing_origin(o)
+    end)
+end
+local function roomscale_cutscene(cut)
+    if cut and config.fp_cut_roomscale_off and not rs.off_by_us then
+        local cur = "?"
+        pcall(function() cur = tostring(vr:get_mod_value("VR_RoomscaleMovement")) end)
+        if cur:find("true", 1, true) then
+            recenter_standing()
+            vr.set_mod_value("VR_RoomscaleMovement", "false")
+            rs.off_by_us = true
+            _G.SAO_ROOMSCALE_ORIG = "true"
+            config.rs_restore = true; save_config()
+            cam_log("rs_off", 0.5, "cutscene: UEVR roomscale movement OFF (it moved the sequence-driven hero, which snapped back = mirrored head movement)")
+        end
+    elseif (not cut or not config.fp_cut_roomscale_off) and rs.off_by_us then
+        recenter_standing()
+        vr.set_mod_value("VR_RoomscaleMovement", "true")
+        rs.off_by_us = false
+        _G.SAO_ROOMSCALE_ORIG = nil
+        config.rs_restore = nil; save_config()
+        cam_log("rs_on", 0.5, "cutscene over: UEVR roomscale movement back ON (standing origin recentred)")
+    end
+end
+-- head position in the tracking space relative to the standing origin, turned by UEVR's rotation offset:
+-- x = to the right of the view, z = backwards (the frame UEVR uses for head_offset)
+local head = { lat = 0.0, scale = 100.0, scale_t = -100.0 }
+local function head_sample(now)
+    local hp = read_pose(vr.get_hmd_index())
+    local o = UEVR_Vector3f.new()
+    vr.get_standing_origin(o)
+    local q = UEVR_Quaternionf.new()
+    vr.get_rotation_offset(q)
+    local x = rotate(q, hp.x - o.x, 0.0, hp.z - o.z)
+    head.lat = x
+    if now - head.scale_t > 5.0 then
+        head.scale_t = now
+        local ws = 1.0
+        pcall(function() ws = tonumber(vr:get_mod_value("VR_WorldScale")) or 1.0 end)
+        if not (ws > 0.01 and ws < 100.0) then ws = 1.0 end
+        head.scale = 100.0 * ws
+    end
+end
+
 local PIN_JUMP = 300.0       -- cm in one tick: more than that is treated as a bad read (held) ...
 local PIN_SETTLE = 0.5       -- ... unless the new place stays put this long (a real teleport / level change)
 -- Game thread (pre engine tick): read the head and cache it as plain numbers. The stereo callback below
@@ -724,8 +795,10 @@ local PIN_SETTLE = 0.5       -- ... unless the new place stays put this long (a 
 local function pin_sample()
     local now = os.clock()
     pin.cutscene = gate.view_other
-    if pin.cutscene and not pin.was_cut then pin.trace = 20 end    -- log the first 20 samples of a cutscene
+    if pin.cutscene and not pin.was_cut then pin.trace = 20; pin.diag = nil end    -- log the first 20 samples of a cutscene
     pin.was_cut = pin.cutscene
+    guarded("roomscale_cut", roomscale_cutscene, pin.cutscene)
+    guarded("head_sample", head_sample, now)
     -- yaw frozen / released (set by the callback, logged here: no file IO on the render thread)
     local frozen = pin.frozen_yaw ~= nil
     if frozen ~= (pin.yaw_logged == true) then
@@ -834,6 +907,22 @@ local function pin_sample()
             20 - pin.trace, x and string.format("%.0f %.0f %.0f", x, y, z) or "-", tostring(src), pin.x, pin.y, pin.z,
             pin.out_x, pin.out_y, pin.out_z, pin.out_yaw, pin.in_yaw, status))
     end
+    -- 'cutscene head movement' diagnostic: once per cutscene, when the head has moved 10 cm sideways
+    if pin.cutscene and pin.have then
+        if pin.diag == nil then
+            pin.diag = { lat0 = head.lat, x0 = pin.x, y0 = pin.y, done = false }
+        elseif not pin.diag.done and math.abs(head.lat - pin.diag.lat0) > 0.10 then
+            pin.diag.done = true
+            local r = math.rad(pin.out_yaw)
+            local rx, ry = -math.sin(r), math.cos(r)               -- the view's right in the world
+            local pawn_side = (pin.x - pin.diag.x0) * rx + (pin.y - pin.diag.y0) * ry
+            local mirror = config.fp_mirror_fix and -1 or 1
+            log_line(string.format("[sao_motion] cam: cutscene head movement: head %.0f cm %s (view frame) -> view moves %.0f cm %s by the head offset%s; the followed hero moved %.0f cm along the view's right meanwhile (roomscale %s)",
+                math.abs(head.lat - pin.diag.lat0) * 100, (head.lat - pin.diag.lat0) > 0 and "RIGHT" or "LEFT",
+                math.abs(head.lat - pin.diag.lat0) * head.scale, ((head.lat - pin.diag.lat0) * mirror) > 0 and "RIGHT" or "LEFT",
+                config.fp_mirror_fix and " (mirror fix ON)" or "", pawn_side, rs.off_by_us and "OFF by the mod" or "unchanged"))
+        end
+    end
 end
 local function pin_apply(position, rotation)
     if not pin.have or (os.clock() - pin.t) > 2.0 then return false end   -- no good head position: leave the game camera
@@ -852,6 +941,11 @@ local function pin_apply(position, rotation)
     local r = math.rad(yaw)
     local ox = px + math.cos(r) * config.fp_eye_forward
     local oy = py + math.sin(r) * config.fp_eye_forward
+    if pin.cutscene and config.fp_mirror_fix and finite(head.lat) then
+        -- UEVR adds lat * scale along the view's right afterwards: pre-subtract twice that = mirrored
+        local k = -2.0 * head.lat * head.scale
+        ox, oy = ox - math.sin(r) * k, oy + math.cos(r) * k
+    end
     local oz = pz + config.fp_eye_up
     position.x, position.y, position.z = ox, oy, oz
     rotation.x, rotation.y, rotation.z = 0.0, yaw, 0.0
@@ -1236,6 +1330,8 @@ local function draw_ui()
     toggle("First person camera at the hero's eyes (also in cutscenes) - untick only in an emergency", "fp_lock")
     toggle("Pin the view to the head in the stereo hook (best; untick = offset fallback)", "fp_pin")
     toggle("Fallback only: cutscenes keep my view direction steady", "fp_cutscene_yaw")
+    toggle("Cutscenes: switch UEVR roomscale movement off (fixes mirrored head movement)", "fp_cut_roomscale_off")
+    toggle("Mirror fix: invert sideways head movement in cutscenes (only if it still feels swapped)", "fp_mirror_fix")
     if imgui.button("Cutscene camera turns the wrong way: flip") then
         config.fp_yaw_sign = -(config.fp_yaw_sign or 1); save_config(); yaw_release()
     end
