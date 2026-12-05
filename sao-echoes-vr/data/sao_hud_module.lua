@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 8
+local CONFIG_VERSION = 9
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,6 +28,10 @@ local defaults = {
     margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
+    -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
+    -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
+    -- so the top row stays put in view while the bottom row ends up lower.
+    quad_drop = 0.15,
     -- UEVR overlay options applied each time the script loads (UEVR config key -> value).
     -- These are the values tuned in the UEVR "Overlay Options" panel (Quad overlay).
     uevr_settings = {
@@ -208,6 +212,7 @@ local function apply_uevr_settings()
     if config.uevr_settings == nil then return end
     for key, value in pairs(config.uevr_settings) do
         local ok, err = pcall(function()
+            if key == "UI_Y_Offset" then value = value - (config.quad_drop or 0) end
             uevr.params.vr:set_mod_value(key, string.format("%.3f", value))
         end)
         if not ok then log_error("set_mod_value " .. key, err) end
@@ -285,6 +290,9 @@ local function process_widget(widget, full, w, h)
     local dx, dy = inward_offset(cached.ax, cached.ay, mx, my, w, h)
     dx = dx + fx * w
     dy = dy + fy * h
+    -- Compensate the lowered HUD image: raise elements back up by how high they sit (1 - ay)
+    local px_per_m = h / ((config.uevr_settings and config.uevr_settings.UI_Size) or 1.688)
+    dy = dy - (config.quad_drop or 0) * px_per_m * (1.0 - cached.ay)
 
     apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
@@ -352,6 +360,13 @@ local function draw_ui()
     local y_changed, y_value = imgui.slider_float("Top/bottom margin (all HUD)", config.margin_y, 0.0, 0.25)
     if y_changed then
         config.margin_y = y_value
+        save_config()
+    end
+
+    local q_changed, q_value = imgui.slider_float("Lower whole HUD (metres)", config.quad_drop or 0.0, 0.0, 0.5)
+    if q_changed then
+        config.quad_drop = q_value
+        apply_uevr_settings()
         save_config()
     end
 
