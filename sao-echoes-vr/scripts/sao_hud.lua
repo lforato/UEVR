@@ -1,40 +1,49 @@
 -- SAO: Echoes of Aincrad - VR HUD layout (UEVR Lua plugin)
--- Step 1: pull on-screen UI toward the centre (VR field of view is narrower than a monitor).
+-- Step 1: add margins so on-screen UI sits further from the screen edges
+-- (the VR field of view is narrower than a monitor), WITHOUT shrinking it.
 --
--- Built from the game's REAL widget names (found with the discovery log):
---   The in-game HUD is one live widget, WBP_Cockpit, whose children are named by role:
---   Minimap, Information (pickup notices), SystemAnnounceBox, PurposeLogs (quest log),
---   PlayerUnitGauge_*, DPadGuide (holds the ItemBelt), FaceButtonGuide, ButtonGuideLeft/Right, ...
---
--- Two mechanisms:
---   1. hud_scale: scales the whole WBP_Cockpit toward the screen centre. Everything on the HUD
---      moves inward at once (a 0.80 scale pulls each edge in by 10%).
---   2. rules: per-child nudges (e.g. minimap further left, notifications further right).
+-- How it works (built from the game's real widget names):
+--   The in-game HUD is one live widget, WBP_Cockpit, whose direct children are the HUD pieces
+--   (Minimap, Information, PlayerUnitGauge_*, DPadGuide/ItemBelt, ...). Each child sits in a
+--   canvas slot with an anchor (0 = left/top edge, 1 = right/bottom edge, 0.5 = centre).
+--   For every child we read that anchor and push it inward:
+--       dx = (0.5 - anchor_x) * 2 * margin_x * UI_width      (left edge -> +x, right edge -> -x)
+--       dy = (0.5 - anchor_y) * 2 * margin_y * UI_height     (top edge  -> +y, bottom edge -> -y)
+--   Centred or full-screen elements get ~0, so only edge-hugging UI moves.
+--   Optional per-element extras (rules) are added on top, e.g. minimap a bit further in.
 --
 -- Only LIVE widgets (/Engine/Transient...) are touched. Template copies (/Game/...) are ignored.
 
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 2
+local CONFIG_VERSION = 3
 
 local defaults = {
     config_version = CONFIG_VERSION,
-    -- Scale of the whole HUD around the screen centre. 1.0 = untouched, lower = more centred.
-    hud_scale = 0.80,
-    -- Extra inward push for the rules below, as a fraction of UI width/height.
-    safe_margin = 0.05,
+    -- Margin from each screen edge, as a fraction of the UI width / height (0.08 = 8%).
+    margin_x = 0.08,
+    margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
-    -- child: variable name of a direct child of WBP_Cockpit, or class name for top-level widgets.
-    -- anchor: edge(s) the widget hugs; the nudge always moves it toward the centre.
-    -- scale : multiplier on safe_margin.  ox/oy: extra manual offset in UI pixels (+x right, +y down).
+    -- Direct children of WBP_Cockpit that must NOT be moved (world-anchored or full-screen effects).
+    skip_children = {
+        "LockOnCursor", "DangerEffect", "FadeEffect", "BossDefeated", "SpectatorModeWidget",
+        "ChatShortcutWheel", "EmoteShortcutWheel", "WarpWheel",
+    },
+    -- Extra per-element nudges on top of the general margin.
+    -- child   : variable name of a direct child of WBP_Cockpit (or toplevel = class name of a
+    --           widget owned by the game instance, e.g. WBP_MessageWindow).
+    -- extra_x / extra_y : additional margin as a fraction of UI width/height, applied toward the
+    --           centre by the anchor side (positive = further in).
+    -- fallback_ax / fallback_ay : anchor used only if the slot anchor cannot be read
+    --           (0 = left/top, 1 = right/bottom).
     rules = {
-        { name = "minimap",       child = "Minimap",           anchor = "right", scale = 1.0, ox = 0, oy = 0, enabled = true },
-        { name = "notifications", child = "Information",       anchor = "left",  scale = 1.0, ox = 0, oy = 0, enabled = true },
-        { name = "system_notice", child = "SystemAnnounceBox", anchor = "left",  scale = 1.0, ox = 0, oy = 0, enabled = true },
-        { name = "quest_log",     child = "PurposeLogs",       anchor = "right", scale = 1.0, ox = 0, oy = 0, enabled = true },
-        { name = "chat_dialog",   toplevel = "WBP_MessageWindow", anchor = "left", scale = 1.0, ox = 0, oy = 0, enabled = true },
+        { name = "minimap",       child = "Minimap",           extra_x = 0.03, extra_y = 0.0, fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
+        { name = "notifications", child = "Information",       extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "system_notice", child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
+        { name = "quest_log",     child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
+        { name = "chat_dialog",   toplevel = "WBP_MessageWindow", extra_x = 0.03, extra_y = 0.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
     },
 }
 
@@ -57,16 +66,24 @@ end
 -- ---------------------------------------------------------------------------
 local user_widget_class = uevr.api:find_uobject("Class /Script/UMG.UserWidget")
 local vector2d_struct = uevr.api:find_uobject("ScriptStruct /Script/CoreUObject.Vector2D")
+local logged_once = {}
 local seen_names = {}
-local logged_match = {}
 local errors_logged = 0
-local status = { root = 0, scanned = 0, matches = {} }
+local anchor_cache = {} -- widget address -> { ax, ay, ok }
+local status = { scanned = 0, cockpit = 0, moved = 0, anchors_ok = 0, anchors_failed = 0, matches = {} }
 
 local function log_line(text)
     local f = io.open(LOG_FILE, "a")
     if f then
         f:write(text .. "\n")
         f:close()
+    end
+end
+
+local function log_once(key, text)
+    if not logged_once[key] then
+        logged_once[key] = true
+        log_line(text)
     end
 end
 
@@ -87,10 +104,6 @@ local function ui_size()
     return 1920, 1080
 end
 
-local function has(anchor, edge)
-    return string.find(anchor or "", edge, 1, true) ~= nil
-end
-
 local function make_vec2(x, y)
     local v = StructObject.new(vector2d_struct)
     v.X = x
@@ -98,41 +111,103 @@ local function make_vec2(x, y)
     return v
 end
 
-local function call_vec2(widget, fn_name, x, y, what)
+local function set_translation(widget, x, y, what)
     local ok, err = pcall(function()
-        widget:call(fn_name, make_vec2(x, y))
+        widget:call("SetRenderTranslation", make_vec2(x, y))
     end)
-    if not ok then log_error(what .. "/" .. fn_name, err) end
+    if not ok then log_error(what .. "/SetRenderTranslation", err) end
     return ok
 end
 
-local function nudge_for(rule, w, h)
-    local m = config.safe_margin * (rule.scale or 1.0)
-    local dx, dy = rule.ox or 0, rule.oy or 0
-    local a = rule.anchor
-    if has(a, "left") then dx = dx + m * w end
-    if has(a, "right") then dx = dx - m * w end
-    if has(a, "top") then dy = dy + m * h end
-    if has(a, "bottom") then dy = dy - m * h end
-    return dx, dy
+-- Read the canvas-slot anchor of a widget: returns ax, ay (0..1) or nil if unreadable.
+local function read_anchor(widget)
+    local ok, ax, ay = pcall(function()
+        local slot = widget.Slot
+        local layout = slot:GetLayout()
+        local anchors = layout.Anchors
+        local minx, miny = anchors.Minimum.X, anchors.Minimum.Y
+        local maxx, maxy = anchors.Maximum.X, anchors.Maximum.Y
+        return (minx + maxx) / 2.0, (miny + maxy) / 2.0
+    end)
+    if ok and type(ax) == "number" and type(ay) == "number" then
+        return ax, ay
+    end
+    return nil, nil
+end
+
+local function in_list(list, value)
+    for _, v in ipairs(list) do
+        if v == value then return true end
+    end
+    return false
+end
+
+local function find_rule(child, top)
+    for _, rule in ipairs(config.rules) do
+        if rule.enabled then
+            if rule.child and child ~= nil and rule.child == child then return rule end
+            if rule.toplevel and top ~= nil and rule.toplevel == top then return rule end
+        end
+    end
+    return nil
+end
+
+-- Offset toward the centre for an element anchored at (ax, ay)
+local function inward_offset(ax, ay, mx, my, w, h)
+    return (0.5 - ax) * 2.0 * mx * w, (0.5 - ay) * 2.0 * my * h
 end
 
 -- ---------------------------------------------------------------------------
 -- Main scan
 -- ---------------------------------------------------------------------------
-local function match_rule(full)
+local function process_widget(widget, full, w, h)
     -- direct child of the live cockpit:  ...WBP_Cockpit_C_123.WidgetTree_456.<Child>
     local child = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.([%w_]+)$")
     -- top-level widget owned by the game instance:  ...BP_RODGameInstance_C_1.<Class>_C_2
     local top = full:match("BP_RODGameInstance_C_%d+%.([%w_]+)_C_%d+$")
 
-    for _, rule in ipairs(config.rules) do
-        if rule.enabled then
-            if rule.child and child == rule.child then return rule end
-            if rule.toplevel and top == rule.toplevel then return rule end
+    if child == nil and top ~= "WBP_MessageWindow" then return end
+    if child ~= nil and in_list(config.skip_children, child) then return end
+
+    local rule = find_rule(child, top)
+    local name = child or top
+
+    -- Anchor: read from the canvas slot (cached), else rule fallback, else leave alone
+    local addr = widget:get_address()
+    local cached = anchor_cache[addr]
+    if cached == nil then
+        local ax, ay = read_anchor(widget)
+        if ax ~= nil then
+            cached = { ax = ax, ay = ay, ok = true }
+            status.anchors_ok = status.anchors_ok + 1
+            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor (%.2f, %.2f) read from slot", name, ax, ay))
+        elseif rule then
+            cached = { ax = rule.fallback_ax or 0.5, ay = rule.fallback_ay or 0.5, ok = false }
+            status.anchors_failed = status.anchors_failed + 1
+            log_once("anchor_" .. name, string.format("[sao_hud] %s anchor unreadable, using fallback (%.2f, %.2f)", name, cached.ax, cached.ay))
+        else
+            cached = { ax = 0.5, ay = 0.5, ok = false }
+            status.anchors_failed = status.anchors_failed + 1
+            log_once("anchor_" .. name, "[sao_hud] " .. name .. " anchor unreadable, left in place")
         end
+        anchor_cache[addr] = cached
     end
-    return nil
+
+    local mx, my = config.margin_x, config.margin_y
+    if rule then
+        mx = mx + (rule.extra_x or 0)
+        my = my + (rule.extra_y or 0)
+    end
+
+    -- Top-level widgets (the message window) are not in the cockpit canvas: only apply when a rule says so
+    if child == nil and rule == nil then return end
+
+    local dx, dy = inward_offset(cached.ax, cached.ay, mx, my, w, h)
+    if set_translation(widget, dx, dy, name) then
+        status.moved = status.moved + 1
+        if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
+        log_once("moved_" .. name, string.format("[sao_hud] %s shifted (%.1f, %.1f)", name, dx, dy))
+    end
 end
 
 local function scan()
@@ -141,8 +216,7 @@ local function scan()
     if widgets == nil then return end
 
     local w, h = ui_size()
-    status.root = 0
-    status.scanned = 0
+    status.scanned, status.cockpit, status.moved = 0, 0, 0
     for k in pairs(status.matches) do status.matches[k] = 0 end
 
     for _, widget in ipairs(widgets) do
@@ -157,28 +231,13 @@ local function scan()
                 log_line(full)
             end
 
-            -- 1. HUD root: scale the whole cockpit toward the screen centre
             if full:match("BP_RODGameInstance_C_%d+%.WBP_Cockpit_C_%d+$") then
-                status.root = status.root + 1
-                local s = config.hud_scale or 1.0
-                call_vec2(widget, "SetRenderScale", s, s, "cockpit")
-                if not logged_match["__root"] then
-                    logged_match["__root"] = true
-                    log_line("[sao_hud] cockpit root found, scale " .. tostring(s))
-                end
-            else
-                -- 2. Per-child nudges
-                local rule = match_rule(full)
-                if rule then
-                    local dx, dy = nudge_for(rule, w, h)
-                    call_vec2(widget, "SetRenderTranslation", dx, dy, rule.name)
-                    status.matches[rule.name] = (status.matches[rule.name] or 0) + 1
-                    if not logged_match[rule.name] then
-                        logged_match[rule.name] = true
-                        log_line(string.format("[sao_hud] rule '%s' matched, nudge (%.1f, %.1f)", rule.name, dx, dy))
-                    end
-                end
+                status.cockpit = status.cockpit + 1
+                log_once("cockpit", "[sao_hud] live cockpit found")
             end
+
+            local ok, err = pcall(process_widget, widget, full, w, h)
+            if not ok then log_error("process_widget", err) end
         end
     end
 end
@@ -193,20 +252,20 @@ uevr.sdk.callbacks.on_pre_engine_tick(function(engine, delta)
 end)
 
 -- ---------------------------------------------------------------------------
--- UEVR overlay: tune the layout live and save it
+-- UEVR overlay: tune the margins live and save them
 -- ---------------------------------------------------------------------------
 uevr.sdk.callbacks.on_draw_ui(function()
-    imgui.text("SAO Echoes of Aincrad - HUD layout")
+    imgui.text("SAO Echoes of Aincrad - HUD margins")
 
-    local s_changed, s_value = imgui.slider_float("HUD scale (lower = more centred)", config.hud_scale, 0.5, 1.0)
-    if s_changed then
-        config.hud_scale = s_value
+    local x_changed, x_value = imgui.slider_float("Side margin (fraction of width)", config.margin_x, 0.0, 0.25)
+    if x_changed then
+        config.margin_x = x_value
         save_config()
     end
 
-    local m_changed, m_value = imgui.slider_float("Extra inward nudge (rules)", config.safe_margin, 0.0, 0.25)
-    if m_changed then
-        config.safe_margin = m_value
+    local y_changed, y_value = imgui.slider_float("Top/bottom margin (fraction of height)", config.margin_y, 0.0, 0.25)
+    if y_changed then
+        config.margin_y = y_value
         save_config()
     end
 
@@ -217,13 +276,16 @@ uevr.sdk.callbacks.on_draw_ui(function()
     end
 
     imgui.separator()
-    imgui.text(string.format("Live widgets scanned: %d   HUD root found: %d", status.scanned, status.root))
-    if status.root == 0 then
-        imgui.text("HUD root not found yet - start playing (not just the menu).")
+    imgui.text(string.format("Live widgets: %d   cockpit found: %d   HUD pieces moved: %d",
+        status.scanned, status.cockpit, status.moved))
+    imgui.text(string.format("Anchors read from slots: %d   failed (fallback used): %d",
+        status.anchors_ok, status.anchors_failed))
+    if status.cockpit == 0 then
+        imgui.text("HUD not found yet - start playing (not just the menu).")
     end
     for _, rule in ipairs(config.rules) do
         local e_changed, e_value = imgui.checkbox(
-            string.format("%s [%s]  matched: %d", rule.name, rule.anchor, status.matches[rule.name] or 0),
+            string.format("%s  extra %.0f%%  matched: %d", rule.name, (rule.extra_x or 0) * 100, status.matches[rule.name] or 0),
             rule.enabled)
         if e_changed then
             rule.enabled = e_value
