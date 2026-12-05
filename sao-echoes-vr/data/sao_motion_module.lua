@@ -30,9 +30,10 @@ local defaults = {
     map_double = 0.45,           -- right stick pressed twice within this many seconds = map
     press_time = 0.12,           -- seconds an injected button stays down
     x_hold = 0.3,                -- LEFT X: tap = items (game B), held this long = interact (doors / talk / checkpoints)
-    skill_speed = 4.5,           -- m/s needed for a skill swing (grip + trigger held): same as a normal attack
+    skill_speed = 4.5,           -- UNUSED (kept for old configs): every attack uses swing_speed
+    skill_sector = 50,           -- degrees either side of straight down (skill 1) / straight up (skill 2); the rest = skill 3
     swing_speed = 4.5,           -- m/s needed for an attack swing
-    strong_speed = 4.5,          -- m/s needed (with the right grip held) for a STRONG attack: clearly faster than a normal swing
+    strong_speed = 4.5,          -- UNUSED (kept for old configs): every attack uses swing_speed
     swing_cooldown = 0.5,
     swap_x_b = true,             -- physical B = game X (dodge / quick skip), physical X = tap/hold logic above
     direction_stick = true,      -- a sideways / forward swing also tilts the left stick that way for the attack
@@ -350,7 +351,7 @@ local function tick_inner(delta)
         local vx, vy, vz = (rp.x - prev_right.x) / delta, (rp.y - prev_right.y) / delta, (rp.z - prev_right.z) / delta
         last_speed = math.sqrt(vx * vx + vy * vy + vz * vz)
         local busy = seq_running(os.clock())
-        if not busy and last_speed > (skill_mode and config.skill_speed or config.swing_speed) and swing_cooldown <= 0.0 then
+        if not busy and last_speed > config.swing_speed and swing_cooldown <= 0.0 then   -- ONE threshold for every attack
             local kind = classify_swing(vx, vy, vz, hmd_r)
             swing_cooldown = config.swing_cooldown
             event("swing", string.format("%s %.1f m/s", kind, last_speed))
@@ -367,8 +368,14 @@ local function tick_inner(delta)
                 local fx, _, fz = rotate(hmd_r, 0, 0, -1)
                 local yaw = math.atan(fx, -fz)
                 local lat = vx * math.cos(-yaw) + vz * math.sin(-yaw)
+                -- direction in the (sideways, vertical) plane, forward part ignored: -90 = straight down, +90 = up,
+                -- 0 = horizontal (left or right). Three sectors cover the whole circle: always a skill.
+                local half = math.max(5.0, math.min(85.0, config.skill_sector or 50))
+                local ang = 0.0
+                if math.abs(lat) + math.abs(vy) > 0.3 then ang = math.deg(math.atan(vy, math.abs(lat))) end
                 local n
-                if math.abs(vy) >= math.abs(lat) then n = (vy < 0) and 1 or 2 else n = 3 end
+                if ang <= -90.0 + half then n = 1 elseif ang >= 90.0 - half then n = 2 else n = 3 end
+                debug_log(string.format("skill direction: %.0f deg (sideways %.1f, vertical %.1f m/s, sector +-%.0f) -> skill %d", ang, lat, vy, half, n))
                 dir_frames = 0
                 skill_sel, skill_sel_until = n, os.clock() + 0.7
                 local sm = rawget(_G, "SAO_SKILLMAP")
@@ -1028,9 +1035,8 @@ local function draw_ui()
     toggle("Left trigger = consumables selector", "consume_button")
     toggle("Haptics", "haptics")
     toggle("Log gestures", "debug_log")
-    slider("Swing speed needed (m/s)", "swing_speed", 0.8, 9.0)
-    slider("Strong attack: grip + swing at least this fast (m/s)", "strong_speed", 2.0, 14.0)
-    slider("Skill swing speed needed (m/s, grip + trigger)", "skill_speed", 0.8, 9.0)
+    slider("Swing speed needed for EVERY attack and skill (m/s)", "swing_speed", 0.8, 9.0)
+    slider("Skill sectors: degrees around straight down (1) / up (2); the rest = sideways (3)", "skill_sector", 20.0, 80.0)
     slider("Posture-break attack: heavy button held (s)", "crush_charge", 0.2, 2.0)
     slider("Skill: shift alone before the button (s)", "skill_pre", 0.0, 0.4)
     slider("Skill: button held (s)", "skill_hold", 0.05, 0.6)
