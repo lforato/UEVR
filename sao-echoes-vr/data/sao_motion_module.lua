@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 2
+local CONFIG_VERSION = 3
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -34,7 +34,17 @@ local defaults = {
     reach_depth = 0.55,      -- left hand this far below the headset (and to the left) = reaching for the consumables belt
     press_frames = 4,        -- how many input frames a gesture button is held
     -- Gamepad button for each action (A B X Y LB RB LT RT DPAD_UP DPAD_DOWN DPAD_LEFT DPAD_RIGHT L3 R3)
-    buttons = { light = "X", heavy = "Y", item = "DPAD_DOWN", guard = "LT", belt = "" }, -- belt: button that opens the consumables bar ("" = detect only)
+    -- Game defaults (gamepad, from the Echoes of Aincrad control list): light RB, heavy RT, guard LB,
+    -- dodge B, sprint L3, belt slots D-pad Left/Up/Right, recovery crystal D-pad Down.
+    buttons = { light = "RB", heavy = "RT", item = "DPAD_DOWN", guard = "LB", belt = "", dodge = "B", sprint = "L3",
+                slot_left = "DPAD_LEFT", slot_mid = "DPAD_UP", slot_right = "DPAD_RIGHT" },
+    dodge_speed = 1.3,        -- m/s sideways/back head movement (leaning / stepping) that counts as a dodge
+    dodge_cooldown = 0.6,
+    auto_sprint = true,       -- hold the left stick fully forward = sprint (no awkward L3 click)
+    sprint_stick = 0.92,      -- stick magnitude (0..1) that counts as "fully pushed"
+    sprint_after = 0.35,      -- seconds fully pushed before sprint starts
+    slot_split_left = -0.22,  -- hand sideways (m, head frame) when grabbing from the belt: left of this = slot 1 ...
+    slot_split_right = -0.06, -- ... right of this = slot 3, in between = slot 2
 }
 
 local function read_text(path)
@@ -106,7 +116,11 @@ local pending = {}   -- button name -> frames left to hold
 local last_speed = 0.0
 local last_event = "-"
 local reach_on = false
-local counters = { swing = 0, drink = 0, guard = 0, reach = 0 }
+local reach_lat = 0.0
+local hmd_prev = nil
+local dodge_cd = 0.0
+local sprint_since, sprint_fired = nil, false
+local counters = { swing = 0, drink = 0, guard = 0, reach = 0, dodge = 0, slot = 0 }
 
 local function haptic(hand, duration, amplitude)
     if not config.haptics then return end
@@ -151,6 +165,23 @@ local function tick_inner(engine, delta)
     local lp = read_pose(vr.get_left_controller_index())
 
     swing_cooldown = math.max(0.0, swing_cooldown - delta)
+    dodge_cd = math.max(0.0, dodge_cd - delta)
+
+    -- Dodge: quick sideways / backward head movement (lean or step) ----------------
+    if hmd_prev ~= nil then
+        local hvx, hvz = (hmd_p.x - hmd_prev.x) / delta, (hmd_p.z - hmd_prev.z) / delta
+        local fx0, _, fz0 = rotate(hmd_r, 0, 0, -1)
+        local forward = hvx * fx0 + hvz * fz0                    -- + = moving the way you face
+        local hspeed = math.sqrt(hvx * hvx + hvz * hvz)
+        if hspeed > config.dodge_speed and forward < hspeed * 0.5 and dodge_cd <= 0.0 then
+            dodge_cd = config.dodge_cooldown
+            event("dodge", string.format("%.1f m/s", hspeed))
+            haptic("left", 0.1, 0.5)
+            haptic("right", 0.1, 0.5)
+            press(config.buttons.dodge)
+        end
+    end
+    hmd_prev = { x = hmd_p.x, z = hmd_p.z }
 
     -- Swing --------------------------------------------------------------
     if prev_right ~= nil then
@@ -187,9 +218,23 @@ local function tick_inner(engine, delta)
 
     -- Reach down: left hand low near the left hip = consumables belt ------------------
     local reaching = (hmd_p.y - lp.y) > config.reach_depth and not at_mouth
+    if reaching then
+        local rx, _, rz = rotate(hmd_r, 1, 0, 0)                       -- head-frame right vector
+        reach_lat = (lp.x - hmd_p.x) * rx + (lp.z - hmd_p.z) * rz
+    end
     if reaching ~= reach_on then
         reach_on = reaching
-        if reaching then event("reach", "belt"); haptic("left", 0.1, 0.5) else debug_log("reach released") end
+        if reaching then
+            event("reach", "belt")
+            haptic("left", 0.1, 0.5)
+        else
+            -- hand comes back up from the belt: use the slot under it
+            local slot = (reach_lat < config.slot_split_left) and "slot_left"
+                or (reach_lat > config.slot_split_right) and "slot_right" or "slot_mid"
+            event("slot", string.format("%s (%.2f m)", slot, reach_lat))
+            haptic("left", 0.15, 0.8)
+            press(config.buttons[slot])
+        end
     end
 
     -- Guard: left hand raised in front of the face --------------------------
@@ -217,6 +262,7 @@ end
 
 -- Called by the loader for every XInput state read
 local BUTTONS = {
+    
     A = "XINPUT_GAMEPAD_A", B = "XINPUT_GAMEPAD_B", X = "XINPUT_GAMEPAD_X", Y = "XINPUT_GAMEPAD_Y",
     LB = "XINPUT_GAMEPAD_LEFT_SHOULDER", RB = "XINPUT_GAMEPAD_RIGHT_SHOULDER",
     DPAD_UP = "XINPUT_GAMEPAD_DPAD_UP", DPAD_DOWN = "XINPUT_GAMEPAD_DPAD_DOWN",
@@ -241,6 +287,25 @@ local function xinput(retval, user_index, state)
     end
     if guard_on and config.buttons.guard then apply(config.buttons.guard) end
     if reach_on and config.buttons.belt and config.buttons.belt ~= "" then apply(config.buttons.belt) end
+
+    -- Auto sprint: stick fully pushed for a moment = one sprint press (instead of clicking L3)
+    if config.auto_sprint and config.buttons.sprint then
+        local ok, mag = pcall(function()
+            local x, y = pad.sThumbLX / 32767.0, pad.sThumbLY / 32767.0
+            return math.sqrt(x * x + y * y)
+        end)
+        local now = os.clock()
+        if ok and mag > config.sprint_stick then
+            sprint_since = sprint_since or now
+            if not sprint_fired and (now - sprint_since) >= config.sprint_after then
+                sprint_fired = true
+                pending[config.buttons.sprint] = config.press_frames
+                debug_log("auto sprint")
+            end
+        else
+            sprint_since, sprint_fired = nil, false
+        end
+    end
 end
 
 local function draw_ui()

@@ -501,10 +501,66 @@ local function discover_player(delta)
     end
 end
 
+-- Research: the game's input actions and which keys they are bound to (for gesture -> button mapping)
+local input_scanned = false
+local function discover_input(delta)
+    if input_scanned or discover_runs < 1 then return end
+    log_line("[sao_input] ---- scan v4")
+    input_scanned = true
+    local function name_of(o) return o and o:get_full_name() or "nil" end
+    local actions = uevr.api:find_uobject("Class /Script/EnhancedInput.InputAction")
+    local list = actions and actions:get_objects_matching(false) or {}
+    local n = 0
+    for _, a in ipairs(list) do
+        local full = a:get_full_name()
+        if not string.find(full, "Default__", 1, true) and n < 120 then
+            n = n + 1
+            log_line("[sao_input] action " .. full)
+        end
+    end
+    local ctxc = uevr.api:find_uobject("Class /Script/EnhancedInput.InputMappingContext")
+    local ctxs = ctxc and ctxc:get_objects_matching(false) or {}
+    for _, ctx in ipairs(ctxs) do
+        local full = ctx:get_full_name()
+        if not string.find(full, "Default__", 1, true) and string.find(full, "IMC_GP_Quest", 1, true) then
+            log_line("[sao_input] context " .. full)
+            pcall(function()
+                local c = ctx:get_class()
+                local depth = 0
+                while c ~= nil and depth < 4 do
+                    local f = c:get_child_properties()
+                    local names = {}
+                    while f ~= nil do
+                        names[#names + 1] = f:get_fname():to_string() .. ":" .. f:get_class():get_fname():to_string()
+                        f = f:get_next()
+                    end
+                    log_line("[sao_input]   props of " .. c:get_full_name() .. ": " .. table.concat(names, ", "))
+                    c = c:get_super()
+                    depth = depth + 1
+                end
+            end)
+            local ok, err = pcall(function()
+                local maps = ctx.DefaultKeyMappings.Mappings
+                local count = #maps
+                log_line("[sao_input]   mappings: " .. tostring(count))
+                for i = 1, count do
+                    local m = maps[i]
+                    local act = m.Action and m.Action:get_full_name():match("%.([%w_]+)$") or "?"
+                    local key = "?"
+                    pcall(function() key = m.Key.KeyName:to_string() end)
+                    log_line(string.format("[sao_input]   %s <- %s", act, key))
+                end
+            end)
+            if not ok then log_line("[sao_input]   mappings unreadable: " .. tostring(err)) end
+        end
+    end
+end
 local elapsed = 0.0
 local function tick(engine, delta)
     local okd, errd = pcall(discover_player, delta)
     if not okd then log_error("discover_player", errd) end
+    local oki, erri = pcall(discover_input, delta)
+    if not oki then log_error("discover_input", erri) end
     local okw, errw = pcall(weapon_tick, delta)
     if not okw then log_error("weapon_tick", errw) end
     elapsed = elapsed + delta
