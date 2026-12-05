@@ -128,7 +128,7 @@ local SLOT_BUTTON = { VirtualRightTop = "RB", VirtualRightBottom = "RT", Bottom 
 local CONSUME_NAMES = { "Left", "UP", "Right", "Down" }   -- DPadGuide KeyAssign_<name>: 1 left, 2 up, 3 right, 4 down
 -- Widget references captured by the scan (UserWidgets only). They are re-captured from fresh objects on
 -- every scan and validated with UEVR_UObjectHook.exists() before every use between scans.
-local W = { fguide = nil, dguide = nil, key = {}, sk = {}, ckey = {} }
+local W = { fguide = nil, dguide = nil, key = {}, sk = {}, ckey = {}, citem = {} }
 local guide_base = {}     -- "skills" / "consumables" -> { dx, dy, rule } (layout computed by the scan)
 local skill_order = {}    -- slot names in use, in gesture order
 local anchor_cache = {} -- widget address -> { ax, ay, ok }
@@ -384,7 +384,7 @@ local function scan()
     status.scanned, status.cockpit, status.moved = 0, 0, 0
     for k in pairs(status.matches) do status.matches[k] = 0 end
     -- fresh references every scan (objects returned by the enumeration are alive right now)
-    W.fguide, W.dguide, W.key, W.sk, W.ckey = nil, nil, {}, {}, {}
+    W.fguide, W.dguide, W.key, W.sk, W.ckey, W.citem = nil, nil, {}, {}, {}, {}
     if #widgets > 6000 then log_once("many_widgets", "[sao_hud] note: " .. #widgets .. " user widgets enumerated per scan") end
 
     for _, widget in ipairs(widgets) do
@@ -414,6 +414,8 @@ local function scan()
             end
             local slot_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.KeyAssign_(%a+)$")
             if slot_name then W.ckey[slot_name] = widget end
+            local item_name = full:match("WBP_Cockpit_C_%d+%.WidgetTree_%d+%.DPadGuide%.WidgetTree_%d+%.CurrentItem_(%a+)$")
+            if item_name then W.citem[item_name] = widget end
 
             local ok, err = pcall(process_widget, widget, full, w, h)
             if not ok then log_error("process_widget", err) end
@@ -634,31 +636,40 @@ local function rebuild_skill_slots()
     end
 end
 
--- canvas position of a circle inside its guide (for the one-row layout); nil if unreadable
+-- Canvas box of a guide child (centre + size, in the guide's own coordinates; same space as its render
+-- translation, so the guide's own scale does not matter). Cached per widget; nil if unreadable.
 local pos_cache = {}
-local function circle_pos(o, nm)
+local function slot_box(o, nm)
     if not valid(o) then return nil end
     local addr = o:get_address()
     local c = pos_cache[addr]
     if c ~= nil then return c or nil end
-    local ok, x, y, info = pcall(function()
+    local ok, box, info = pcall(function()
         local layout = o.Slot:GetLayout()
-        local off, an = layout.Offsets, layout.Anchors
-        return off.Left, off.Top, string.format("anchor %.2f,%.2f offset %.1f,%.1f size %.1f,%.1f align %.2f,%.2f",
-            an.Minimum.X, an.Minimum.Y, off.Left, off.Top, off.Right, off.Bottom, layout.Alignment.X, layout.Alignment.Y)
+        local off, an, al = layout.Offsets, layout.Anchors, layout.Alignment
+        local w, h = off.Right, off.Bottom            -- size when the anchors are a point
+        if an.Minimum.X ~= an.Maximum.X or an.Minimum.Y ~= an.Maximum.Y then error("stretched anchors") end
+        local b = { cx = off.Left + (0.5 - al.X) * w, cy = off.Top + (0.5 - al.Y) * h, w = w, h = h,
+                    ax = an.Minimum.X, ay = an.Minimum.Y }
+        return b, string.format("anchor %.2f,%.2f centre %.1f,%.1f size %.1f,%.1f", b.ax, b.ay, b.cx, b.cy, w, h)
     end)
-    if ok and type(x) == "number" and type(y) == "number" then
-        pos_cache[addr] = { x = x, y = y }
-        log_line("[sao_hud] circle " .. nm .. ": " .. info)
-        return pos_cache[addr]
+    if ok and type(box) == "table" and type(box.cx) == "number" then
+        pos_cache[addr] = box
+        log_line("[sao_hud] box " .. nm .. ": " .. info)
+        return box
     end
     pos_cache[addr] = false
-    log_line("[sao_hud] circle " .. nm .. ": canvas position NOT readable (" .. tostring(x) .. ") - keeping the game's arrangement")
+    log_line("[sao_hud] box " .. nm .. ": canvas position NOT readable (" .. tostring(box) .. ")")
     return nil
+end
+local function circle_pos(o, nm)
+    local b = slot_box(o, nm)
+    return b and { x = b.cx, y = b.cy } or nil
 end
 
 local marker_check, marker_state = 0.0, {}
--- put a texture on an Image (only when it differs: SetBrushFromTexture invalidates the layout)
+-- put a texture on an Image (only when it differs: SetBrushFromTexture invalidates the layout); rotation
+-- around the centre, uniform scale, so the shape stays straight
 local function set_icon(icon, tex, angle, dx, dy, scale, key)
     if not valid(icon) or tex == nil then return end
     local cur = nil
@@ -666,9 +677,10 @@ local function set_icon(icon, tex, angle, dx, dy, scale, key)
     local same = false
     pcall(function() same = cur ~= nil and cur:get_address() == tex:get_address() end)
     if not same then
-        guide_call(icon, "SetBrushFromTexture", tex, false)
-        if not marker_state[key] then marker_state[key] = true; log_line("[sao_hud] marker " .. key .. " applied") end
+        guide_call(icon, "SetBrushFromTexture", tex, true)   -- true = image size from the texture (no stretching)
+        if not marker_state[key] then marker_state[key] = true; log_line(string.format("[sao_hud] marker %s applied (angle %d)", key, angle)) end
     end
+    guide_call(icon, "SetRenderTransformPivot", make_vec2(0.5, 0.5))
     guide_call(icon, "SetRenderTransformAngle", angle)
     guide_call(icon, "SetRenderScale", make_vec2(scale, scale))
     guide_call(icon, "SetRenderTranslation", make_vec2(dx, dy))
@@ -676,7 +688,9 @@ local function set_icon(icon, tex, angle, dx, dy, scale, key)
     guide_call(icon, "SetRenderOpacity", 1.0)
 end
 
-local function skill_markers()
+-- skill circles: each marker sits centred on its skill circle (the KeyAssign glyph is moved onto the
+-- SkillIcon's centre); up/down = two arrows back to back, left/right = the same sideways, stab = a dot
+local function skill_markers(row_dx)
     local c = config.skill_arrows
     if not c.enabled then return end
     local arrow = find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1])
@@ -686,16 +700,21 @@ local function skill_markers()
         local nm = skill_order[n]
         local key = nm and W.key[nm]
         if key then
+            local kb, sb = slot_box(key, "KeyAssign_" .. nm), slot_box(W.sk[nm], "SkillIcon_" .. nm)
+            local rd = row_dx and row_dx[n] or { 0.0, 0.0 }
+            local tx, ty = rd[1], rd[2]
+            if kb and sb then tx, ty = tx + sb.cx - kb.cx, ty + sb.cy - kb.cy end   -- glyph onto the circle centre
+            guide_call(key, "SetRenderTranslation", make_vec2(tx, ty))
             local a1 = child(child(key, "ButtonIcon"), "Icon")
             local a2 = child(child(key, "ButtonIconBack"), "Icon")
             if a1 == nil and a2 == nil then log_once("noicon_" .. nm, "[sao_hud] skill " .. n .. " (" .. nm .. "): glyph Image not reachable through ButtonIcon.Icon") end
-            if n == 1 then        -- up / down: two arrows back to back, vertical
+            if n == 1 then
                 set_icon(a1, arrow, -90 + b, 0, -g, s, "skill1_up")
                 set_icon(a2, arrow, 90 + b, 0, g, s, "skill1_down")
-            elseif n == 2 then    -- left / right
+            elseif n == 2 then
                 set_icon(a1, arrow, 180 + b, -g, 0, s, "skill2_left")
                 set_icon(a2, arrow, 0 + b, g, 0, s, "skill2_right")
-            else                  -- stab: a dot
+            else
                 set_icon(a1, dot, 0, 0, 0, s, "skill3_dot")
                 if a2 then guide_call(a2, "SetRenderOpacity", 0.0) end
             end
@@ -703,14 +722,47 @@ local function skill_markers()
     end
 end
 
+-- consumables: the four D-pad glyphs become four straight arrows in a clean cross between the circles,
+-- each pointing at its circle (left / up / right item, down = crystal). Positions come from the glyphs'
+-- and circles' real canvas boxes; fallback: a cross around the glyphs' own centre, spaced by their size.
 local CONSUME_ANGLE = { Left = 180, UP = -90, Right = 0, Down = 90 }
+local CONSUME_DIR = { Left = { -1, 0 }, UP = { 0, -1 }, Right = { 1, 0 }, Down = { 0, 1 } }
+local CIRCLE_OF = { Left = "Left", UP = "Up", Right = "Right" }
 local function consume_markers()
     local c = config.skill_arrows
     if not c.enabled then return end
     local arrow = find_texture(ARROW_TEXTURES[c.texture] or ARROW_TEXTURES[1])
+    local boxes, cx, cy, n, ksize = {}, 0.0, 0.0, 0, 0.0
+    for _, nm in ipairs(CONSUME_NAMES) do
+        local bx = slot_box(W.ckey[nm], "DPad KeyAssign_" .. nm)
+        if bx then boxes[nm] = bx; cx = cx + bx.cx; cy = cy + bx.cy; n = n + 1; ksize = math.max(ksize, bx.w, bx.h) end
+    end
+    local layout_ok = n == 4
+    local R = nil
+    if layout_ok then
+        cx, cy = cx / 4, cy / 4
+        -- distance from the cross centre to the inner edge of each item circle, minus half an arrow
+        for nm, cname in pairs(CIRCLE_OF) do
+            local cb = slot_box(W.citem[cname], "CurrentItem_" .. cname)
+            if cb then
+                local d = CONSUME_DIR[nm]
+                local dist = (cb.cx - cx) * d[1] + (cb.cy - cy) * d[2] - 0.5 * math.max(cb.w, cb.h) - 0.6 * ksize * c.scale
+                if dist > 0 then R = (R == nil) and dist or math.min(R, dist) end
+            end
+        end
+        R = R or (0.9 * ksize)
+        R = math.max(R, 0.6 * ksize)
+        log_once("cross_" .. string.format("%.0f", R), string.format("[sao_hud] consumable arrows: cross at %.1f,%.1f radius %.1f (glyph size %.1f)", cx, cy, R, ksize))
+    else
+        log_once("cross_fallback", "[sao_hud] consumable arrows: glyph boxes not readable - arrows stay on the game's glyph spots")
+    end
     for _, nm in ipairs(CONSUME_NAMES) do
         local key = W.ckey[nm]
         if key then
+            if layout_ok then
+                local d, bx = CONSUME_DIR[nm], boxes[nm]
+                guide_call(key, "SetRenderTranslation", make_vec2(cx + d[1] * R - bx.cx, cy + d[2] * R - bx.cy))
+            end
             local a1 = child(child(key, "ButtonIcon"), "Icon")
             local a2 = child(child(key, "ButtonIconBack"), "Icon")
             set_icon(a1, arrow, CONSUME_ANGLE[nm] + c.base_angle, 0, 0, c.scale, "consume_" .. nm)
@@ -789,18 +841,19 @@ local function guides_tick(delta)
             for _, nm in ipairs(skill_order) do used[nm] = true end
             local pts, cx, cy, np = {}, 0.0, 0.0, 0
             for n, nm in ipairs(skill_order) do
-                local p = config.skill_arrows.row and circle_pos(W.key[nm], nm) or nil
+                local p = config.skill_arrows.row and circle_pos(W.sk[nm], "SkillIcon_" .. nm) or nil
                 if p then pts[n] = p; cx = cx + p.x; cy = cy + p.y; np = np + 1 end
             end
             local row_ok = np == #skill_order and np > 0
             if row_ok then cx, cy = cx / np, cy / np end
+            local row_dx = {}
             for n, nm in ipairs(skill_order) do
                 local dx, dy = 0.0, 0.0
                 if row_ok then
                     dx = cx + (n - (np + 1) / 2) * config.skill_arrows.gap - pts[n].x
                     dy = cy - pts[n].y
                 end
-                guide_call(W.key[nm], "SetRenderTranslation", make_vec2(dx, dy))
+                row_dx[n] = { dx, dy }      -- the glyph / marker follows in skill_markers (centred on the circle)
                 guide_call(W.sk[nm], "SetRenderTranslation", make_vec2(dx, dy))
                 guide_call(W.sk[nm], "SetRenderOpacity", 1.0)
                 guide_call(W.key[nm], "SetRenderOpacity", 1.0)   -- the marker circle (the game fades it with shift)
@@ -813,7 +866,7 @@ local function guides_tick(delta)
                     guide_call(W.key[nm], "SetRenderOpacity", 0.0)
                 end
             end
-            if marker_check <= 0.0 or sk_on ~= last.skill then skill_markers() end
+            if marker_check <= 0.0 or sk_on ~= last.skill then skill_markers(row_dx) end
         end
     end
     last.skill = sk_on
@@ -904,14 +957,14 @@ local function draw_ui()
     local ch1, v1 = imgui.checkbox("Skill arrows##sa_en", sa.enabled); if ch1 then sa.enabled = v1; save_config() end
     local ch2, v2 = imgui.checkbox("Circles side by side##sa_row", sa.row); if ch2 then sa.row = v2; save_config() end
     if imgui.button("Next arrow image (" .. tostring(sa.texture) .. "/" .. #ARROW_TEXTURES .. ")##sa_tex") then
-        sa.texture = sa.texture % #ARROW_TEXTURES + 1; marker_check = 0.0; save_config()
+        sa.texture = sa.texture % #ARROW_TEXTURES + 1; marker_check = 0.0; save_config(); log_line("[sao_hud] arrow texture now " .. tostring(ARROW_TEXTURES[sa.texture]) .. ", base angle " .. sa.base_angle .. " deg")
     end
     imgui.same_line()
     if imgui.button("Next dot image (" .. tostring(sa.dot) .. "/" .. #DOT_TEXTURES .. ")##sa_dot") then
         sa.dot = sa.dot % #DOT_TEXTURES + 1; marker_check = 0.0; save_config()
     end
-    if imgui.button("Rotate arrows 90##sa_rot") then
-        sa.base_angle = (sa.base_angle + 90) % 360; marker_check = 0.0; save_config()
+    if imgui.button("Turn arrows 45 deg (if they look crooked)##sa_rot") then
+        sa.base_angle = (sa.base_angle + 45) % 360; marker_check = 0.0; save_config(); log_line("[sao_hud] arrow base angle now " .. sa.base_angle .. " deg, texture " .. tostring(ARROW_TEXTURES[sa.texture]))
     end
     local ch3, v3 = imgui.slider_float("Circle gap##sa_gap", sa.gap, 60, 260); if ch3 then sa.gap = v3; save_config() end
     local ch5, v5 = imgui.slider_float("Arrow spread##sa_sp", sa.spread, 0, 50); if ch5 then sa.spread = v5; marker_check = 0.0; save_config() end
