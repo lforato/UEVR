@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 10
+local CONFIG_VERSION = 11
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -31,7 +31,7 @@ local defaults = {
     -- Lower the whole HUD image by this many metres (UEVR UI_Y_Offset goes negative). Elements are raised
     -- back up in proportion to how high they sit (top row fully, centre half, bottom row not at all),
     -- so the top row stays put in view while the bottom row ends up lower.
-    quad_drop = 0.30,
+    quad_drop = 0.0, -- OFF: lowering the whole HUD image did not give the wanted result (see git history)
     -- The top row can only be raised back this many UI pixels before it leaves the top of the image
     -- (it only has about 46px of native margin + the general margin). Past that it drops a little in view.
     comp_cap_px = 100,
