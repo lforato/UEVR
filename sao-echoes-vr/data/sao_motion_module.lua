@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 29
+local CONFIG_VERSION = 30
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -29,6 +29,7 @@ local defaults = {
     consume_flick = 0.5,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
     skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (stab forward)
     crush_hold = 0.6,            -- seconds the right grip must be held before a swing becomes a charged (Crush) attack; a swing sooner = heavy attack
+    map_double = 0.45,           -- press the right stick twice within this many seconds = open the map (Y also opens it)
     press_time = 0.12,           -- seconds a button injected for an action is held down (time based, not frame based)
     crush_charge = 0.6,          -- seconds the heavy button is held down by the swing (the charge), then released
     interact_both = true,        -- physical LEFT X presses the game's B (pick up) AND X (doors / talk) together
@@ -160,6 +161,7 @@ local rh_lat = 0.0                              -- right hand sideways of the he
 local lh_lat, lh_up = 0.0, 0.0                  -- LEFT hand: sideways of the head / height relative to the head (m)
 local con_ox, con_oy = 0.0, 0.0                 -- where the left hand was when Y went down
 local y_prev, y_since, lt_prev = false, 0.0, false
+local last_r3, r3_prev = -10.0, false
 local con_active, con_sel, con_dwell, con_assigned = false, nil, 0.0, false
 local holds = {}                                -- button name -> os.clock() until which it is held
 local pickup_on = false
@@ -588,6 +590,22 @@ local function xinput(retval, user_index, state)
     grip_ready = grip_held and not shift and grip_since ~= nil and (now - grip_since) >= config.crush_hold
     if grip_ready and not was_ready then event("crush", "ready: swing now"); haptic("right", 0.1, 0.5) end
 
+    -- Right stick pressed twice quickly = open the map (the game still gets the clicks: lock-on on/off)
+    local r3 = _G["XINPUT_GAMEPAD_RIGHT_THUMB"]
+    if r3 then
+        local r3_now = (pad.wButtons & r3) ~= 0
+        if r3_now and not r3_prev then
+            if (now - last_r3) < config.map_double then
+                holds[config.buttons.map] = now + config.press_time * 1.5
+                event("map", "right stick twice")
+                last_r3 = -10.0
+            else
+                last_r3 = now
+            end
+        end
+        r3_prev = r3_now
+    end
+
     -- Skill mode: the sword-hand trigger holds the game's shift (left trigger) for us
     if trig_r then apply("LT") end
     _G.SAO_SKILL = { active = trig_r, sel = (os.clock() < skill_sel_until) and skill_sel or nil }
@@ -684,7 +702,7 @@ local function draw_ui()
         imgui.text("CONSUMABLES: hold the LEFT TRIGGER, flick the left stick left / up / right = item 1 / 2 / 3,")
         imgui.text("down = recovery crystal, let go of the trigger = use it. Tap the trigger = crystal.")
         imgui.text("Keep the stick pushed ~1 s = change that slot's item.")
-        imgui.text("Y = map.  Right stick click = lock-on (the game's own).  Left stick fully forward = sprint.")
+        imgui.text("Y or the RIGHT STICK pressed twice = map.  A single right stick click = lock-on (the game's own).  Left stick fully forward = sprint.")
         imgui.text("Full picture guide: claude.ai artifact 7KxQ169qnGBLq2HRWGd91i (open on PC / phone).")
     end    if imgui.collapsing_header("First person lock") then
         local fc, fv = imgui.checkbox("I am in a cutscene right now (force the lock off)", fp_force_cutscene)
