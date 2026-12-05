@@ -15,7 +15,7 @@
 
 local CONFIG_FILE = "sao_motion_config.json"
 local LOG_FILE = "sao_widget_log.txt"
-local CONFIG_VERSION = 28
+local CONFIG_VERSION = 29
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,7 +28,8 @@ local defaults = {
     consume_assign = 2.0,        -- seconds the stick stays pushed on one slot to open that slot's "change item" (long press)
     consume_flick = 0.5,         -- how far (0..1) the LEFT STICK is pushed to pick left / up / right / down
     skill_buttons = { "RB", "RT", "A" },  -- game buttons pressed with shift for skill 1 (vertical swing), 2 (sideways swing), 3 (stab forward)
-    crush_hold = 0.35,           -- seconds the right grip must be held before a swing becomes a Crush Attack
+    crush_hold = 0.6,            -- seconds the right grip must be held before a swing becomes a charged (Crush) attack; a swing sooner = heavy attack
+    press_time = 0.12,           -- seconds a button injected for an action is held down (time based, not frame based)
     crush_charge = 0.6,          -- seconds the heavy button is held down by the swing (the charge), then released
     interact_both = true,        -- physical LEFT X presses the game's B (pick up) AND X (doors / talk) together
     guard_gesture = false,       -- raising the left hand guards by itself (off: guard = hold the left grip)
@@ -175,7 +176,7 @@ local function haptic(hand, duration, amplitude)
 end
 
 local function press(name)
-    if config.inject_input and name then pending[name] = config.press_frames end
+    if config.inject_input and name then holds[name] = os.clock() + config.press_time end
 end
 
 local function event(name, detail)
@@ -308,7 +309,12 @@ local function tick_inner(engine, delta)
                     debug_log("skill mode: " .. kind .. " does nothing")
                 end
             else
-                press(config.buttons.light)
+                if grip_held then
+                    event("heavy", "grip + swing")
+                    press(config.buttons.heavy)
+                else
+                    press(config.buttons.light)
+                end
             end
         end
     end
@@ -592,7 +598,7 @@ local function xinput(retval, user_index, state)
         local yb = _G["XINPUT_GAMEPAD_Y"]
         local y_now = yb ~= nil and (pad.wButtons & yb) ~= 0
         if yb then pad.wButtons = pad.wButtons & ~yb end        -- Y itself never reaches the game
-        if y_now and not y_prev then pending[config.buttons.map] = config.press_frames; event("map", "Y") end
+        if y_now and not y_prev then holds[config.buttons.map] = now + config.press_time; event("map", "Y") end
         y_prev = y_now
     end
     if config.consume_button and not trig_r then
@@ -656,7 +662,7 @@ local function xinput(retval, user_index, state)
             sprint_since = sprint_since or now
             if not sprint_fired and (now - sprint_since) >= config.sprint_after then
                 sprint_fired = true
-                pending[config.buttons.sprint] = config.press_frames
+                holds[config.buttons.sprint] = os.clock() + config.press_time
                 debug_log("auto sprint")
             end
         else
@@ -668,8 +674,9 @@ end
 local function draw_ui()
     imgui.text("SAO motion controls (Quest 3)")
     if imgui.collapsing_header("How to play (controls)") then
-        imgui.text("Swing the sword = attack (always light, always where you look).")
-        imgui.text("Hold the RIGHT GRIP for a moment (a buzz tells you it is ready), then SWING = Crush Attack.")
+        imgui.text("Swing the sword = normal attack (always where you look).")
+        imgui.text("Hold the RIGHT GRIP and swing at once = strong (heavy) attack.")
+        imgui.text("Hold the RIGHT GRIP until it buzzes (charged), then swing = charge (Crush) attack.")
         imgui.text("Letting go of the grip without a swing does nothing.")
         imgui.text("SWORD SKILLS: hold the RIGHT TRIGGER, then move the sword: up or down = skill 1,")
         imgui.text("sideways = skill 2, stab straight forward = skill 3. Trigger / grip alone do nothing else.")
