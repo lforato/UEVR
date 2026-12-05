@@ -598,6 +598,10 @@ int ScriptContext::setup_bindings() {
             return sol::make_object(s, uevr::API::UObject::static_class());
         },
         "get_fname", &uevr::API::UObject::get_fname,
+        // Safe on stale pointers: the pointer is only looked up in GUObjectArray, never dereferenced
+        // unless it is live. Shadows any reflected UFunction named IsValid (use obj:call("IsValid") for that).
+        "IsValid", [](uevr::API::UObject* self) { return lua::utility::is_object_valid(self); },
+        "is_valid", [](uevr::API::UObject* self) { return lua::utility::is_object_valid(self); },
         "get_short_name", [](sol::this_state s, uevr::API::UObject& self) -> sol::object {
             const auto wstr = self.get_fname()->to_string();
             return sol::make_object(s, utility::narrow(wstr));
@@ -1132,6 +1136,14 @@ int ScriptContext::setup_bindings() {
     );
 
     setup_callback_bindings();
+
+    // Capability flags for scripts written against the SAO fork (feat/sao-uevr-fork).
+    // Test with: if UEVR_FEATURES and UEVR_FEATURES.ftext then ... end
+    m_lua["UEVR_FEATURES"] = m_lua.create_table_with(
+        "ftext", true,        // FText <-> Lua string in properties, call args, out params, return values
+        "isvalid", true,      // obj:IsValid() / obj:is_valid()
+        "camera_pin", false   // no native pawn-head camera pin in this build; use on_early_calculate_stereo_view_offset
+    );
 
     auto out = m_lua.create_table();
     out["params"] = m_plugin_initialize_param;
