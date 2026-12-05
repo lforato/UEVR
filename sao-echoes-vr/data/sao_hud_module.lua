@@ -33,7 +33,7 @@ local defaults = {
     skill_arrows = { enabled = true, row = true, gap = 130, texture = 1, dot = 1, base_angle = 0, scale = 1.0, spread = 14 },
     -- Weapon / shield in the hands (UEVR object hook). Off until switched on in the overlay.
     weapons = {
-        enabled = false,
+        enabled = true,
         right = { rot_x = 68.625, rot_y = 124.875, rot_z = 0.0, loc_x = 0.0, loc_y = 0.0, loc_z = 0.0 }, -- weapon, degrees / UE units (tuned in headset)
         left  = { rot_x = 5.625, rot_y = 34.875, rot_z = 60.75, loc_x = 0.001, loc_y = 2.062, loc_z = -0.375 }, -- shield (tuned in headset)
     },
@@ -708,15 +708,16 @@ local function skill_markers(row_dx)
             local a1 = child(child(key, "ButtonIcon"), "Icon")
             local a2 = child(child(key, "ButtonIconBack"), "Icon")
             if a1 == nil and a2 == nil then log_once("noicon_" .. nm, "[sao_hud] skill " .. n .. " (" .. nm .. "): glyph Image not reachable through ButtonIcon.Icon") end
+            -- trigger + swing DOWN = skill 1, UP = skill 2, HORIZONTAL = skill 3
             if n == 1 then
-                set_icon(a1, arrow, -90 + b, 0, -g, s, "skill1_up")
-                set_icon(a2, arrow, 90 + b, 0, g, s, "skill1_down")
-            elseif n == 2 then
-                set_icon(a1, arrow, 180 + b, -g, 0, s, "skill2_left")
-                set_icon(a2, arrow, 0 + b, g, 0, s, "skill2_right")
-            else
-                set_icon(a1, dot, 0, 0, 0, s, "skill3_dot")
+                set_icon(a1, arrow, 90 + b, 0, 0, s, "skill1_down")
                 if a2 then guide_call(a2, "SetRenderOpacity", 0.0) end
+            elseif n == 2 then
+                set_icon(a1, arrow, -90 + b, 0, 0, s, "skill2_up")
+                if a2 then guide_call(a2, "SetRenderOpacity", 0.0) end
+            else
+                set_icon(a1, arrow, 180 + b, -g, 0, s, "skill3_left")
+                set_icon(a2, arrow, 0 + b, g, 0, s, "skill3_right")
             end
         end
     end

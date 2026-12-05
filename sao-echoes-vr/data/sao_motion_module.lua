@@ -345,10 +345,13 @@ local function tick_inner(delta)
             if dir_x == 0 and dir_y == 0 then dir_frames = 0 end
             if shift_on then
                 -- Sword Skills (right trigger held = shift): up/down = skill 1, sideways = skill 2, stab = skill 3
+                -- trigger + swing DOWN = skill 1, UP = skill 2, HORIZONTAL (either side) = skill 3.
+                -- Only vertical vs sideways matters here (the forward part of a swing is ignored).
+                local fx, _, fz = rotate(hmd_r, 0, 0, -1)
+                local yaw = math.atan(fx, -fz)
+                local lat = vx * math.cos(-yaw) + vz * math.sin(-yaw)
                 local n
-                if kind == "overhead" or kind == "upswing" then n = 1
-                elseif kind == "slash_left" or kind == "slash_right" then n = 2
-                else n = 3 end
+                if math.abs(vy) >= math.abs(lat) then n = (vy < 0) and 1 or 2 else n = 3 end
                 dir_frames = 0
                 skill_sel, skill_sel_until = n, os.clock() + 0.7
                 local sm = rawget(_G, "SAO_SKILLMAP")
