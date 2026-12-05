@@ -19,7 +19,7 @@
 local CONFIG_FILE = "sao_hud_config.json"
 local LOG_FILE = "sao_widget_log.txt"
 local SCAN_INTERVAL = 0.5
-local CONFIG_VERSION = 4
+local CONFIG_VERSION = 5
 
 local defaults = {
     config_version = CONFIG_VERSION,
@@ -28,6 +28,16 @@ local defaults = {
     margin_y = 0.06,
     -- Log every new live widget name once (turn off when not needed).
     discovery = false,
+    -- UEVR overlay options applied each time the script loads (UEVR config key -> value).
+    -- These are the values tuned in the UEVR "Overlay Options" panel (Quad overlay).
+    uevr_settings = {
+        UI_Distance = 2.222,
+        UI_X_Offset = -0.001,
+        UI_Y_Offset = 0.0,
+        UI_Size = 1.688,
+        UI_Framework_Distance = 1.628,
+        UI_Framework_Size = 2.0,
+    },
     -- Direct children of WBP_Cockpit that must NOT be moved (world-anchored or full-screen effects).
     skip_children = {
         "LockOnCursor", "DangerEffect", "FadeEffect", "BossDefeated", "SpectatorModeWidget",
@@ -41,9 +51,14 @@ local defaults = {
     rules = {
         -- Minimap sat too far right: pull it well toward the centre (right-eye friendly).
         { name = "minimap",          child = "Minimap",           extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.0, enabled = true },
-        -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): bring toward centre, raise a bit.
-        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.22, fixed_y = -0.04, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
-        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.22,  fixed_y = -0.04, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
+        -- Health / stamina / soul gauges (top-left): mirror the minimap's distance from its edge.
+        { name = "player_gauges",    child_prefix = "PlayerUnitGauge_", extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        { name = "party_gauges",     children = { "PartnerUnitGauge", "AnotherHeroUnitGauge", "VisitorUnitGauge" }, extra_x = 0.0, extra_y = 0.0, fixed_x = 0.15, fixed_y = 0.0, fallback_ax = 0.0, fallback_ay = 0.0, enabled = true },
+        -- Attack / skill icons (bottom-right) and consumables belt (bottom-left): same distance from the
+        -- edges as the rest of the HUD (not centred), and a bit smaller. The pivot is the screen-side
+        -- corner so shrinking keeps the outer corner in place.
+        { name = "skills",           child = "FaceButtonGuide",   extra_x = 0.0,  extra_y = 0.0, fixed_x = -0.15, fixed_y = 0.0, scale = 0.85, pivot_x = 1.0, pivot_y = 1.0, fallback_ax = 1.0, fallback_ay = 1.0, enabled = true },
+        { name = "consumables",      child = "DPadGuide",         extra_x = 0.0,  extra_y = 0.0, fixed_x = 0.15,  fixed_y = 0.0, scale = 0.85, pivot_x = 0.0, pivot_y = 1.0, fallback_ax = 0.0, fallback_ay = 1.0, enabled = true },
         { name = "notifications",    child = "Information",       extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "system_notice",    child = "SystemAnnounceBox", extra_x = 0.03, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 0.0, fallback_ay = 0.5, enabled = true },
         { name = "quest_log",        child = "PurposeLogs",       extra_x = 0.02, extra_y = 0.0, fixed_x = 0.0,   fixed_y = 0.0,   fallback_ax = 1.0, fallback_ay = 0.5, enabled = true },
@@ -151,12 +166,39 @@ end
 local function find_rule(child, top)
     for _, rule in ipairs(config.rules) do
         if rule.enabled then
-            if rule.child and child ~= nil and rule.child == child then return rule end
+            if child ~= nil then
+                if rule.child and rule.child == child then return rule end
+                if rule.child_prefix and string.sub(child, 1, #rule.child_prefix) == rule.child_prefix then return rule end
+                if rule.children and in_list(rule.children, child) then return rule end
+            end
             if rule.toplevel and top ~= nil and rule.toplevel == top then return rule end
         end
     end
     return nil
 end
+
+-- Optional per-element scale around a pivot (normalised 0..1 in the widget's own space)
+local function apply_scale(widget, rule, what)
+    if rule == nil or rule.scale == nil then return end
+    local s = rule.scale
+    local ok, err = pcall(function()
+        widget:call("SetRenderTransformPivot", make_vec2(rule.pivot_x or 0.5, rule.pivot_y or 0.5))
+        widget:call("SetRenderScale", make_vec2(s, s))
+    end)
+    if not ok then log_error(what .. "/scale", err) end
+end
+
+-- Apply the UEVR overlay options (distance, size, offsets) from the config
+local function apply_uevr_settings()
+    if config.uevr_settings == nil then return end
+    for key, value in pairs(config.uevr_settings) do
+        local ok, err = pcall(function()
+            uevr.params.vr:set_mod_value(key, string.format("%.3f", value))
+        end)
+        if not ok then log_error("set_mod_value " .. key, err) end
+    end
+end
+apply_uevr_settings()
 
 -- Offset toward the centre for an element anchored at (ax, ay)
 local function inward_offset(ax, ay, mx, my, w, h)
@@ -216,6 +258,7 @@ local function process_widget(widget, full, w, h)
     dx = dx + fx * w
     dy = dy + fy * h
 
+    apply_scale(widget, rule, name)
     if set_translation(widget, dx, dy, name) then
         status.moved = status.moved + 1
         if rule then status.matches[rule.name] = (status.matches[rule.name] or 0) + 1 end
@@ -318,6 +361,14 @@ uevr.sdk.callbacks.on_draw_ui(function()
             if fy_changed then
                 rule.fixed_y = fy_value
                 save_config()
+            end
+
+            if rule.scale ~= nil then
+                local sc_changed, sc_value = imgui.slider_float("Size##s_" .. rule.name, rule.scale, 0.4, 1.5)
+                if sc_changed then
+                    rule.scale = sc_value
+                    save_config()
+                end
             end
         end
     end
